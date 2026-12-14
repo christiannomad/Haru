@@ -8,6 +8,7 @@ struct YTComment: Identifiable, Hashable {
     let likes: String
     let replies: String
     let text: String
+    var replyToken: String? = nil
 }
 
 struct YTShort: Identifiable, Hashable {
@@ -92,6 +93,15 @@ enum YTAPI {
     static func comments(token: String) async -> ([YTComment], String?) {
         guard let root = await post("next", ["continuation": token]) else { return ([], nil) }
         let muts = ((root["frameworkUpdates"] as? [String: Any])?["entityBatchUpdate"] as? [String: Any])?["mutations"] as? [[String: Any]] ?? []
+        // 댓글마다 "답글 n개"를 여는 토큰
+        var replyTokens: [String: String] = [:]
+        walk(root) { d in
+            guard let th = d["commentThreadRenderer"] as? [String: Any], let replies = th["replies"],
+                  let outer = th["commentViewModel"] as? [String: Any] else { return false }
+            let vm = outer["commentViewModel"] as? [String: Any] ?? outer
+            if let cid = vm["commentId"] as? String, let t = Self.token(in: replies) { replyTokens[cid] = t }
+            return true
+        }
         let list: [YTComment] = muts.compactMap { m in
             guard let p = (m["payload"] as? [String: Any])?["commentEntityPayload"] as? [String: Any],
                   let props = p["properties"] as? [String: Any] else { return nil }
@@ -103,7 +113,8 @@ enum YTAPI {
                              time: props["publishedTime"] as? String ?? "",
                              likes: tb["likeCountNotliked"] as? String ?? "",
                              replies: tb["replyCount"] as? String ?? "",
-                             text: Self.text(props["content"]) ?? "")
+                             text: Self.text(props["content"]) ?? "",
+                             replyToken: (props["commentId"] as? String).flatMap { replyTokens[$0] })
         }
         // 다음 묶음: 마지막 continuationItemRenderer
         var next: String?
@@ -113,6 +124,46 @@ enum YTAPI {
                let c = last["continuationItemRenderer"] { next = Self.token(in: c) }
         }
         return (list, next)
+    }
+
+    /// 둘러보기 카드용: YouTube Music 추천 재생목록의 곡 (영상 검색은 모음 영상이 섞여서 결과가 부실하다)
+    static func playlistSongs(_ q: String) async -> [Track] {
+        let body: [String: Any] = [
+            "context": ["client": ["clientName": "WEB_REMIX", "clientVersion": "1.20251201.01.00", "hl": ytHL, "gl": "KR"]],
+            "query": q, "params": "EgeKAQQoADgBahAQDhAKEAkQEBAREBUQBBAF",
+        ]
+        var req = URLRequest(url: URL(string: "https://music.youtube.com/youtubei/v1/search?prettyPrint=false")!, timeoutInterval: 8)
+        req.httpMethod = "POST"
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("https://music.youtube.com", forHTTPHeaderField: "Origin")
+        req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
+        guard let (d, _) = try? await URLSession.shared.data(for: req),
+              let root = try? JSONSerialization.jsonObject(with: d) else { return [] }
+        var ids: [String] = []
+        walk(root) { d in
+            guard let item = d["musicResponsiveListItemRenderer"] as? [String: Any],
+                  let nav = item["navigationEndpoint"] as? [String: Any],
+                  let browse = (nav["browseEndpoint"] as? [String: Any])?["browseId"] as? String, browse.hasPrefix("VL") else { return false }
+            ids.append(String(browse.dropFirst(2)))
+            return true
+        }
+        for id in ids.prefix(3) {
+            guard let list = await post("next", ["playlistId": id]) else { continue }
+            var tracks: [Track] = []
+            var seen = Set<String>()
+            walk(list) { d in
+                guard let v = d["playlistPanelVideoRenderer"] as? [String: Any] else { return false }
+                let secs = (text(v["lengthText"]) ?? "").split(separator: ":").reduce(0) { $0 * 60 + (Double($1) ?? 0) }
+                if let vid = v["videoId"] as? String, secs >= 60, secs <= 600, seen.insert(vid).inserted {
+                    let who = text(v["shortBylineText"]) ?? ""
+                    tracks.append(Track(id: vid, title: text(v["title"]) ?? "", artist: who.replacingOccurrences(of: " - Topic", with: ""), duration: secs, channel: who))
+                }
+                return true
+            }
+            if tracks.count >= 5 { return tracks }
+        }
+        return []
     }
 
     static func shorts(_ query: String) async -> [YTShort] {
@@ -149,6 +200,7 @@ struct YTChannel {
     var videoCount = ""
     var avatar: URL?
     var banner: URL?
+    var about = ""
     var videos: [Track] = []
     var next: String?
 }
@@ -179,8 +231,18 @@ extension YTAPI {
     }
 
     /// 유튜브 검색: 채널 + 영상
-    static func searchAll(_ q: String) async -> (channels: [YTChannelHit], videos: [Track]) {
-        guard let root = await post("search", ["query": q]) else { return ([], []) }
+    static func searchAll(_ q: String) async -> (channels: [YTChannelHit], videos: [Track], next: String?) {
+        await searchPage(["query": q])
+    }
+
+    /// 검색 다음 묶음
+    static func searchMore(_ token: String) async -> (channels: [YTChannelHit], videos: [Track], next: String?) {
+        await searchPage(["continuation": token])
+    }
+
+    private static func searchPage(_ body: [String: Any]) async -> (channels: [YTChannelHit], videos: [Track], next: String?) {
+        // 실패하면 같은 토큰으로 다시 시도할 수 있게 그대로 돌려준다
+        guard let root = await post("search", body) else { return ([], [], body["continuation"] as? String) }
         var chans: [YTChannelHit] = []
         var vids: [Track] = []
         var metas: [(String, String, String?, URL?)] = []
@@ -211,7 +273,21 @@ extension YTAPI {
             }
         }
         var seen = Set<String>()
-        return (chans, vids.filter { seen.insert($0.id).inserted })
+        return (chans, vids.filter { seen.insert($0.id).inserted }, nextToken(root))
+    }
+
+    /// 영상 아래 관련 영상. token 이 있으면 다음 묶음
+    static func related(_ id: String, token: String? = nil) async -> (videos: [Track], next: String?) {
+        guard let root = await post("next", token.map { ["continuation": $0] } ?? ["videoId": id]) else { return ([], token) }
+        let items: Any
+        if token == nil {
+            items = ((root["contents"] as? [String: Any])?["twoColumnWatchNextResults"] as? [String: Any])?["secondaryResults"] ?? [:]
+        } else {
+            items = root["onResponseReceivedEndpoints"] ?? [:]
+        }
+        var seen: Set<String> = [id]
+        let videos = await parseLockups(items, channel: "").filter { $0.duration != nil && seen.insert($0.id).inserted }
+        return (videos, nextToken(items))
     }
 
     /// 로그인 없이 새 영상 피드: 내가 보던 채널·아티스트 몇 개를 무작위로 골라 검색한 결과를 섞는다
@@ -243,6 +319,7 @@ extension YTAPI {
     private static func parseLockups(_ o: Any, channel: String) async -> [Track] {
         var out: [Track] = []
         var metas: [(String, String)] = []
+        var owners: [(String, String?, URL?)] = []
         each(o) { d in
             guard let l = d["lockupViewModel"] as? [String: Any], let id = l["contentId"] as? String,
                   (l["contentType"] as? String ?? "").contains("VIDEO") else { return false }
@@ -256,11 +333,28 @@ extension YTAPI {
             var parts: [String] = []
             let rows = ((m?["metadata"] as? [String: Any])?["contentMetadataViewModel"] as? [String: Any])?["metadataRows"] as? [[String: Any]] ?? []
             for r in rows { for p in r["metadataParts"] as? [[String: Any]] ?? [] { if let s = str(p["text"]) { parts.append(s) } } }
-            out.append(Track(id: id, title: title, artist: channel, duration: YouTubeSearch.parseLength(badge), channel: channel))
-            metas.append((id, parts.filter { $0 != channel && !$0.hasPrefix(channel + " ") }.joined(separator: " · ")))
+            // 채널 화면이 아니면(관련 영상) 첫 줄이 채널 이름
+            let owner = channel.isEmpty ? (parts.first ?? "") : channel
+            if channel.isEmpty {
+                var cid: String?, avatar: URL?
+                each(m?["image"] ?? [:]) { x in
+                    if avatar == nil, let a = x["avatarViewModel"] as? [String: Any] { avatar = lastThumb(a["image"]) }
+                    if cid == nil, let b = x["browseEndpoint"] as? [String: Any] { cid = b["browseId"] as? String }
+                    return false
+                }
+                owners.append((id, cid, avatar))
+            }
+            out.append(Track(id: id, title: title, artist: owner, duration: YouTubeSearch.parseLength(badge), channel: owner))
+            metas.append((id, parts.filter { $0 != owner && !$0.hasPrefix(owner + " ") }.joined(separator: " · ")))
             return true
         }
-        await MainActor.run { for (id, m) in metas where !m.isEmpty { YTMeta.line[id] = m } }
+        await MainActor.run {
+            for (id, m) in metas where !m.isEmpty { YTMeta.line[id] = m }
+            for (id, c, a) in owners {
+                if let c { YTMeta.channelID[id] = c }
+                if let a { YTMeta.avatar[id] = a }
+            }
+        }
         return out
     }
 
@@ -288,6 +382,7 @@ extension YTAPI {
             ch.subs = parts.first { ($0.contains("구독자") || $0.lowercased().contains("subscriber")) } ?? ""
             ch.videoCount = parts.first { ($0.contains("동영상") || $0.lowercased().contains("video")) } ?? ""
         }
+        ch.about = ((root["metadata"] as? [String: Any])?["channelMetadataRenderer"] as? [String: Any])?["description"] as? String ?? ""
         ch.videos = await parseLockups(root["contents"] ?? [:], channel: ch.name)
         ch.next = nextToken(root["contents"] ?? [:])
         return ch

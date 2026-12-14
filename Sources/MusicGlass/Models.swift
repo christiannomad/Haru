@@ -73,6 +73,11 @@ func normalizeForMatch(_ s: String) -> String {
 }
 
 enum AppPaths {
+    /// 잘못 잡힌 영상 id → 바로잡은 음원
+    static let matchFixes: [String: Track] = {
+        guard let d = try? Data(contentsOf: support.appendingPathComponent("match_fixes.json")) else { return [:] }
+        return (try? JSONDecoder().decode([String: Track].self, from: d)) ?? [:]
+    }()
     static let support: URL = {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         let dir = base.appendingPathComponent("MusicGlass", isDirectory: true)

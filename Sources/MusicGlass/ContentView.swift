@@ -11,6 +11,7 @@ enum SidebarItem: String, CaseIterable, Identifiable, Hashable {
     case favorites = "좋아요"
     case recent = "최근 재생"
     case saved = "저장된 곡"
+    case videos = "다운로드한 영상"
     case queue = "재생 대기열"
 
     var id: String { rawValue }
@@ -25,16 +26,19 @@ enum SidebarItem: String, CaseIterable, Identifiable, Hashable {
         case .favorites: return "heart.fill"
         case .recent: return "clock.fill"
         case .saved: return "arrow.down.circle.fill"
+        case .videos: return "film.stack.fill"
         case .queue: return "list.bullet"
         }
     }
 }
 
 struct ContentView: View {
-    static let barSpace: CGFloat = 92
+    static let barSpace: CGFloat = 112   // 마지막 줄이 플레이어 바 위에서 멈추게
     @Environment(Player.self) private var player
     @Environment(Library.self) private var library
     @Environment(\.colorScheme) private var scheme
+    /// 쇼츠는 유튜브처럼 화면 높이를 꽉 채운다 (음악이 멈춰 있는 동안 재생 바를 숨긴다)
+    private var shortsFull: Bool { selection == .shorts && path.isEmpty && !player.isPlaying }
     @State private var selection: SidebarItem? = .home
     @State private var path: [Route] = []
     @State private var forward: [Route] = []     // ⌥→ 로 다시 갈 페이지
@@ -244,10 +248,10 @@ struct ContentView: View {
                     Image(systemName: "waveform")
                         .font(.title3.weight(.bold))
                         .foregroundStyle(LinearGradient(colors: [.pink, .purple, .cyan], startPoint: .topLeading, endPoint: .bottomTrailing))
-                    Text("MusicGlass").font(.title3.weight(.bold))
+                    Text("Haru").font(.title3.weight(.bold))
                 }
                 .padding(.horizontal, 16)
-                .padding(.top, 14)
+                .padding(.top, 52)   // 창 닫기·최소화 버튼 아래로
                 .padding(.bottom, 10)
 
                 // 선택 대신 버튼: 이미 고른 메뉴를 다시 눌러도 재생 화면·하위 페이지를 닫고 첫 화면으로
@@ -314,7 +318,7 @@ struct ContentView: View {
                         .transition(.asymmetric(insertion: .move(edge: .trailing).combined(with: .opacity), removal: .opacity))
                     }
                 }
-                .safeAreaPadding(.bottom, Self.barSpace)
+                .safeAreaPadding(.bottom, shortsFull ? 0 : Self.barSpace)
                 .animation(.snappy(duration: 0.3), value: path)
                 .environment(\.navigate) { nav($0) }
                 .opacity(nowPlayingShown ? 0 : 1)
@@ -323,10 +327,19 @@ struct ContentView: View {
             .animation(.spring(duration: 0.45), value: showNowPlaying)
             // 어느 화면(아티스트·믹스 페이지 포함)에서도 플레이어 바가 맨 위에 떠 있게
             .overlay(alignment: .bottom) {
-                if !(showNowPlaying && player.current != nil) {
+                if !(showNowPlaying && player.current != nil) && !shortsFull {
                     PlayerBar(showLyrics: $showLyrics, showNowPlaying: $showNowPlaying)
+                        .frame(maxWidth: 1120)
                         .padding(.horizontal, 16)
-                        .padding(.bottom, 14)
+                        .padding(.bottom, 16)
+                        .frame(maxWidth: .infinity)
+                        // 바 뒤로 지나가는 카드는 서서히 어두워지게
+                        .background(alignment: .bottom) {
+                            let base: Color = scheme == .dark ? .black : .white
+                            LinearGradient(colors: [base.opacity(0), base.opacity(0.92)], startPoint: .top, endPoint: .bottom)
+                                .frame(height: 160)
+                                .allowsHitTesting(false)
+                        }
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
@@ -343,6 +356,7 @@ struct ContentView: View {
             }
         }
         .animation(.spring(duration: 0.45), value: showNowPlaying)
+        // 툴바를 항상 숨기면 창 닫기·최소화 버튼까지 사라진다. 재생 화면에서만 숨긴다.
         .toolbar(showNowPlaying && player.current != nil ? .hidden : .automatic, for: .windowToolbar)
         .inspector(isPresented: Binding(get: { showLyrics && !showNowPlaying }, set: { showLyrics = $0 })) {
             LyricsView()
@@ -350,6 +364,8 @@ struct ContentView: View {
         }
         // 전체 화면에서 툴바에 따로 배경 띠가 생겨 사이드바가 그 위로 튀어나와 보이지 않게
         .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
+        // 본문 위에 창 제목 "Haru" 가 겹쳐 보이지 않게
+        .toolbar(removing: .title)
         .onChange(of: selection) { _, _ in showNowPlaying = false; path = []; forward = [] }
         .onChange(of: path) { _, _ in showNowPlaying = false }
         .onChange(of: player.openNowPlayingRequest) { _, _ in showNowPlaying = true }
@@ -393,6 +409,7 @@ struct ContentView: View {
             TrackListView(title: "최근 재생", symbol: "clock.fill", tracks: library.recent, empty: "아직 들은 곡이 없어요.")
         case .saved:
             TrackListView(title: "저장된 곡", symbol: "arrow.down.circle.fill", tracks: library.saved, empty: "한 번 재생한 곡은 자동으로 저장돼 오프라인에서도 들을 수 있어요.", allowDelete: true)
+        case .videos: DownloadedVideosView()
         case .queue: QueueView()
         }
     }
@@ -517,7 +534,6 @@ struct SearchView: View {
         ("록", "rock", [.gray, .red]),
         ("Lo-fi", "lofi hip hop", [.purple, .indigo]),
         ("OST", "드라마 OST", [.mint, .green]),
-        ("트로트", "트로트", [.yellow, .orange]),
     ]
 
     private var browse: some View {
@@ -645,13 +661,22 @@ struct SearchView: View {
     private func run(force: Bool) async {
         let q = query.trimmingCharacters(in: .whitespaces)
         guard !q.isEmpty, force || q != lastQuery || error != nil else { return }
+        if q != lastQuery { music = []; artist = nil }
         lastQuery = q
         remember(q)
         filter = .all
         loading = true
         error = nil
         artist = nil
-        defer { loading = false }
+        // 늦게 끝난 이전 검색이 지금 검색의 "검색 중"을 꺼 버리지 않게
+        defer { if q == lastQuery { loading = false } }
+        // 둘러보기 장르는 영상 검색이 아니라 YouTube Music 추천 재생목록에서 가져온다
+        // (영상 검색 결과는 대부분 모음 영상이라 전부 걸러져 아무것도 안 떴다)
+        if Self.genres.contains(where: { $0.1 == q }) {
+            let list = await YTDLP.playlistSearch(q)
+            guard q == lastQuery else { return }
+            if !list.isEmpty { music = Self.dedupe(list); return }
+        }
         do {
             // 일반 검색 + 노래 위주 검색을 같이 돌려서, 노래·뮤비와 일반 영상을 나눈다.
             async let extraTask = try? YTDLP.search("\(q) 노래")
@@ -659,6 +684,13 @@ struct SearchView: View {
             let extra = await extraTask ?? []
             guard q == lastQuery else { return }
             music = Self.ranked(Self.dedupe((found + extra).filter(YTDLP.isMusic)), artist: nil)
+
+            // "lofi", "드라이브 노래" 처럼 곡 하나가 아닌 말은 다 걸러질 수 있다 → 추천 재생목록으로
+            if music.isEmpty {
+                let list = await YTDLP.playlistSearch(q)
+                guard q == lastQuery else { return }
+                music = Self.dedupe(list)
+            }
 
             // 아티스트 카드 (한국어로 검색해도 영어 이름 아티스트를 찾는다) + 그 아티스트 곡을 노래 탭 맨 앞에
             Task {
@@ -873,6 +905,7 @@ struct QueueView: View {
                                       removeFromQueue: i != player.index ? { player.removeFromQueue(at: i) } : nil)
                         }
                 }
+                .onMove { player.moveInQueue(from: $0, to: $1) }
             }
             .listStyle(.plain)
             .scrollContentBackground(.hidden)

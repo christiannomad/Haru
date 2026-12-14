@@ -13,6 +13,7 @@ struct YTComment: Identifiable, Hashable {
     let likes: String
     let replies: String
     let text: String
+    var replyToken: String? = nil
 }
 
 struct YTShort: Identifiable, Hashable {
@@ -81,6 +82,15 @@ enum YTWeb {
     static func comments(token: String) async -> ([YTComment], String?) {
         guard let root = await post("next", ["continuation": token]) else { return ([], nil) }
         let muts = ((root["frameworkUpdates"] as? [String: Any])?["entityBatchUpdate"] as? [String: Any])?["mutations"] as? [[String: Any]] ?? []
+        // 댓글마다 "답글 n개"를 여는 토큰
+        var replyTokens: [String: String] = [:]
+        walk(root) { d in
+            guard let th = d["commentThreadRenderer"] as? [String: Any], let replies = th["replies"],
+                  let outer = th["commentViewModel"] as? [String: Any] else { return false }
+            let vm = outer["commentViewModel"] as? [String: Any] ?? outer
+            if let cid = vm["commentId"] as? String, let t = YTWeb.token(in: replies) { replyTokens[cid] = t }
+            return true
+        }
         let list: [YTComment] = muts.compactMap { m in
             guard let p = (m["payload"] as? [String: Any])?["commentEntityPayload"] as? [String: Any],
                   let props = p["properties"] as? [String: Any] else { return nil }
@@ -92,7 +102,8 @@ enum YTWeb {
                              time: props["publishedTime"] as? String ?? "",
                              likes: tb["likeCountNotliked"] as? String ?? "",
                              replies: tb["replyCount"] as? String ?? "",
-                             text: text(props["content"]) ?? "")
+                             text: text(props["content"]) ?? "",
+                             replyToken: (props["commentId"] as? String).flatMap { replyTokens[$0] })
         }
         var next: String?
         for ep in root["onResponseReceivedEndpoints"] as? [[String: Any]] ?? [] {
@@ -101,6 +112,28 @@ enum YTWeb {
                let c = last["continuationItemRenderer"] { next = YTWeb.token(in: c) }
         }
         return (list, next)
+    }
+
+    /// 영상 검색 (제목을 한국어로 받는다 — yt-dlp 검색은 제목이 영어로 번역돼 온다)
+    static func videos(_ query: String) async -> [Track] {
+        guard let root = await post("search", ["query": query]) else { return [] }
+        var out: [Track] = []
+        func scan(_ o: Any) {
+            if let d = o as? [String: Any] {
+                if let v = d["videoRenderer"] as? [String: Any], let id = v["videoId"] as? String {
+                    let ch = text(v["ownerText"]) ?? ""
+                    let parts = (text(v["lengthText"]) ?? "").split(separator: ":").compactMap { Double($0) }
+                    out.append(Track(id: id, title: text(v["title"]) ?? "", artist: ch.replacingOccurrences(of: " - Topic", with: ""),
+                                     duration: parts.isEmpty ? nil : parts.reduce(0) { $0 * 60 + $1 }, channel: ch))
+                    return
+                }
+                // 순서가 있는 배열만 따라가야 검색 순위가 유지된다
+                for key in d.keys.sorted() { scan(d[key]!) }
+            } else if let a = o as? [Any] { for v in a { scan(v) } }
+        }
+        scan(root["contents"] ?? [:])
+        var seen = Set<String>()
+        return out.filter { seen.insert($0.id).inserted }
     }
 
     static func shorts(_ query: String) async -> [YTShort] {
@@ -186,21 +219,61 @@ struct CommentsPanel: View {
 
 struct CommentRowMac: View {
     let c: YTComment
+    var isReply = false
+    @State private var open = false
+    @State private var replies: [YTComment] = []
+    @State private var next: String?
+    @State private var loading = false
+    private let blue = Color(red: 0.24, green: 0.65, blue: 1)
+
+    private func load(_ token: String) {
+        guard !loading else { return }
+        loading = true
+        Task {
+            let (list, n) = await YTWeb.comments(token: token)
+            let have = Set(replies.map(\.id))
+            replies += list.filter { !have.contains($0.id) }
+            // 못 불러왔으면 같은 토큰으로 다시 누를 수 있게
+            next = list.isEmpty ? token : n
+            loading = false
+        }
+    }
+
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
             Group {
                 if let u = c.avatar { AsyncImage(url: u) { $0.resizable().scaledToFill() } placeholder: { Color.white.opacity(0.15) } }
                 else { ChannelBadge(name: c.author.replacingOccurrences(of: "@", with: ""), size: 32) }
             }
-            .frame(width: 32, height: 32).clipShape(Circle())
+            .frame(width: isReply ? 22 : 32, height: isReply ? 22 : 32).clipShape(Circle())
             VStack(alignment: .leading, spacing: 4) {
                 Text("\(c.author) · \(c.time)").font(.system(size: 12)).foregroundStyle(.white.opacity(0.6))
                 Text(c.text).font(.system(size: 14)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: 16) {
                     if !c.likes.isEmpty { Label(c.likes, systemImage: "hand.thumbsup") }
-                    if !c.replies.isEmpty, c.replies != "0" { Text("답글 \(c.replies)개").foregroundStyle(Color(red: 0.24, green: 0.65, blue: 1)) }
+                    if !c.replies.isEmpty, c.replies != "0" {
+                        Button {
+                            open.toggle()
+                            if open, replies.isEmpty, let t = c.replyToken { load(t) }
+                        } label: {
+                            Label("답글 \(c.replies)개", systemImage: open ? "chevron.up" : "chevron.down")
+                                .foregroundStyle(blue).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(c.replyToken == nil)
+                    }
                 }
                 .font(.system(size: 12)).foregroundStyle(.white.opacity(0.6))
+                if open {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(replies) { r in CommentRowMac(c: r, isReply: true) }
+                        if loading { ProgressView().controlSize(.small) }
+                        else if let t = next {
+                            Button("답글 더보기") { load(t) }.buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(blue)
+                        }
+                    }
+                    .padding(.top, 8)
+                }
             }
         }
     }
@@ -215,6 +288,8 @@ final class MacShortsModel {
     var currentID: String?
     var paused = false
     let av = AVPlayer()
+    /// 화면에 안 보이는 중. 주소를 받아온 뒤에 혼자 재생을 시작하지 않게 막는다
+    @ObservationIgnored var hidden = false
     @ObservationIgnored private var queries: [String] = []
     @ObservationIgnored private var urls: [String: URL] = [:]
     @ObservationIgnored private var loopObs: Any?
@@ -267,17 +342,18 @@ final class MacShortsModel {
             }
             guard currentID == id, let u else { return }
             av.replaceCurrentItem(with: AVPlayerItem(url: u))
-            av.play()
+            if !hidden, !paused { av.play() }
         }
         if let i = items.firstIndex(where: { $0.id == id }), i >= items.count - 4 { more() }
     }
 
     func togglePause() { paused.toggle(); paused ? av.pause() : av.play() }
-    func stop() { av.pause() }
+    func stop() { hidden = true; av.pause() }
     /// 다른 화면으로 넘어갈 때 일시정지, 돌아오면 보던 것만 이어서
-    private var pausedByHide = false
-    func hide() { if !paused, av.rate > 0 { av.pause(); pausedByHide = true } }
-    func unhide() { if pausedByHide { pausedByHide = false; if !paused { av.play() } } }
+    func hide() { hidden = true; av.pause() }
+    func unhide() { hidden = false; if !paused, av.currentItem != nil { av.play() } }
+    /// 노래를 틀면: 멈추고, 쇼츠 화면으로 돌아와도 혼자 다시 시작하지 않는다
+    func yield() { paused = true; av.pause() }
 }
 
 struct ShortsMacView: View {
@@ -328,7 +404,7 @@ struct ShortsMacView: View {
             if let s = commentsFor {
                 CommentsPanel(videoID: s.id) { withAnimation(.snappy) { commentsFor = nil } }
                     .frame(width: 380)
-                    .padding(.top, 52).padding(.bottom, ContentView.barSpace)
+                    .padding(.top, 16).padding(.bottom, 16)
                     .background(.black.opacity(0.35))
                     .transition(.move(edge: .trailing))
             }
@@ -345,6 +421,7 @@ struct ShortsMacView: View {
         .onKeyPress(.space) { model.togglePause(); return .handled }
         .onAppear {
             focused = true
+            model.hidden = !active
             if player.isPlaying { player.togglePlay() }
             syncVolume()
             model.start(artists: artists)
@@ -355,7 +432,8 @@ struct ShortsMacView: View {
             if let m = monitor { NSEvent.removeMonitor(m); monitor = nil }
         }
         .onChange(of: active) { _, a in if a { model.unhide() } else { model.hide() } }
-        .onChange(of: player.isPlaying) { _, playing in if playing { model.hide() } }
+        .onChange(of: player.isPlaying) { _, playing in if playing { model.yield() } }
+        .onChange(of: player.current?.id) { _, id in if id != nil { model.yield() } }
         .onChange(of: player.volume) { _, _ in syncVolume() }
         .onChange(of: player.muted) { _, _ in syncVolume() }
         .onChange(of: model.items.count) { _, _ in
@@ -399,7 +477,7 @@ struct ShortsMacView: View {
 
     private func page(_ s: YTShort, size: CGSize) -> some View {
         // 위쪽 제목 막대와 아래쪽 재생 바 자리를 빼고, 옆 버튼 열(약 80pt)도 남겨 둔 안에서 9:16 으로
-        let topInset: CGFloat = 52, bottomInset = ContentView.barSpace
+        let topInset: CGFloat = 8, bottomInset: CGFloat = player.isPlaying ? 8 : 12
         let availH = max(240, size.height - topInset - bottomInset - 16)
         let availW = max(200, size.width - 110 - 70)
         let h = min(availH, availW * 16 / 9)

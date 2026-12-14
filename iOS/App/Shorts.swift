@@ -15,7 +15,7 @@ struct CommentsSheet: View {
         NavigationStack {
             List {
                 ForEach(items) { c in
-                    CommentRow(c: c).listRowBackground(Color.clear).listRowSeparator(.hidden)
+                    CommentRow(c: c, expandable: true).listRowBackground(Color.clear).listRowSeparator(.hidden)
                         .onAppear { if c == items.last { more() } }
                 }
                 if loading { HStack { Spacer(); ProgressView(); Spacer() }.listRowBackground(Color.clear) }
@@ -53,19 +53,62 @@ struct CommentsSheet: View {
 struct CommentRow: View {
     let c: YTComment
     var lines: Int? = nil
+    var expandable = false
+    var isReply = false
+    @State private var open = false
+    @State private var replies: [YTComment] = []
+    @State private var next: String?
+    @State private var loading = false
+    private let blue = Color(red: 0.24, green: 0.65, blue: 1)
+
+    private func load(_ token: String) {
+        guard !loading else { return }
+        loading = true
+        Task {
+            let (list, n) = await YTAPI.comments(token: token)
+            let have = Set(replies.map(\.id))
+            replies += list.filter { !have.contains($0.id) }
+            next = list.isEmpty ? token : n   // 못 불러왔으면 다시 누를 수 있게
+            loading = false
+        }
+    }
+
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
             AsyncImage(url: c.avatar) { i in i.resizable().scaledToFill() } placeholder: { ChannelAvatar(name: c.author.replacingOccurrences(of: "@", with: ""), size: 32) }
-                .frame(width: 32, height: 32).clipShape(Circle())
+                .frame(width: isReply ? 24 : 32, height: isReply ? 24 : 32).clipShape(Circle())
             VStack(alignment: .leading, spacing: 4) {
                 Text("\(c.author) · \(c.time)").font(.system(size: 12)).foregroundStyle(Color.ytGray)
                 Text(c.text).font(.system(size: 14)).lineLimit(lines)
                 HStack(spacing: 18) {
                     Label(c.likes, systemImage: "hand.thumbsup")
                     Image(systemName: "hand.thumbsdown")
-                    if !c.replies.isEmpty, c.replies != "0" { Text(L("답글 \(c.replies)개", "\(c.replies) replies")).foregroundStyle(Color(red: 0.24, green: 0.65, blue: 1)) }
+                    if !c.replies.isEmpty, c.replies != "0" {
+                        if expandable {
+                            Button {
+                                open.toggle()
+                                if open, replies.isEmpty, let t = c.replyToken { load(t) }
+                            } label: {
+                                Label(L("답글 \(c.replies)개", "\(c.replies) replies"), systemImage: open ? "chevron.up" : "chevron.down")
+                                    .foregroundStyle(blue).padding(.vertical, 6).contentShape(Rectangle())
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(c.replyToken == nil)
+                        } else {
+                            Text(L("답글 \(c.replies)개", "\(c.replies) replies")).foregroundStyle(blue)
+                        }
+                    }
                 }
                 .font(.system(size: 12)).foregroundStyle(Color.ytGray).padding(.top, 2)
+                if open {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(replies) { r in CommentRow(c: r, isReply: true) }
+                        if loading { ProgressView() }
+                        else if let t = next {
+                            Button(L("답글 더보기", "More replies")) { load(t) }.buttonStyle(.borderless).font(.system(size: 13)).foregroundStyle(blue)
+                        }
+                    }
+                }
             }
         }
         .padding(.vertical, 4)
@@ -79,6 +122,10 @@ struct CommentRow: View {
     static let shared = PiPHub()
     private var layers: [WeakLayer] = []
     private struct WeakLayer { weak var v: VideoLayer.V? }
+    /// 앱을 나가면서 작은 창으로 갔는지. 앱 안에서 버튼으로 켠 작은 창은 그대로 둔다
+    private var leftApp = false
+    /// 버튼을 눌러 켠 경우만 실패를 알린다. 자동 시도는 제어 센터·알림 센터를 열 때도 일어나고, 거기서는 iOS 가 거절하는 게 정상
+    private var userRequested = false
 
     override init() {
         super.init()
@@ -90,6 +137,7 @@ struct CommentRow: View {
         // 백그라운드: PiP 가 아니면 화면 레이어를 떼어 소리만 계속 나오게 (레이어가 붙어 있으면 iOS 가 재생을 멈춘다)
         nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
+                self?.leftApp = true
                 Task { @MainActor in
                     try? await Task.sleep(for: .milliseconds(900))
                     self?.detachIfNeeded()
@@ -99,6 +147,10 @@ struct CommentRow: View {
         nc.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.reattach() }
         }
+        // 앱으로 돌아오면 작은 창을 닫고 영상을 앱 화면으로
+        nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.returnToApp() }
+        }
     }
 
     func register(_ v: VideoLayer.V) { layers.removeAll { $0.v == nil }; layers.append(WeakLayer(v: v)) }
@@ -106,11 +158,51 @@ struct CommentRow: View {
     private var visible: VideoLayer.V? { layers.compactMap(\.v).last { $0.window != nil && $0.alpha > 0.01 && !$0.isHidden && $0.pip != nil && $0.autoPiP } }
     var isActive: Bool { layers.compactMap(\.v).contains { $0.pip?.isPictureInPictureActive == true } }
     /// 버튼으로 바로 PiP 시작
-    func start() { visible?.pip?.startPictureInPicture() }
+    func start(_ player: AVPlayer) {
+        reattach()
+        let mine = layers.compactMap(\.v).filter { $0.window != nil && $0.pl.player === player && $0.pip != nil }
+        guard let pip = (mine.last { $0.autoPiP } ?? mine.last)?.pip else {
+            Downloads.shared.lastError = L("이 영상은 작은 창을 지원하지 않아요", "Picture in Picture isn't available for this video")
+            return
+        }
+        if pip.isPictureInPictureActive { pip.stopPictureInPicture(); return }
+        leftApp = false
+        userRequested = true
+        Task { @MainActor in
+            // 막 불러온 영상은 잠깐 뒤에야 작은 창이 가능해진다
+            for _ in 0..<12 where !pip.isPictureInPicturePossible { try? await Task.sleep(for: .milliseconds(250)) }
+            if pip.isPictureInPicturePossible { pip.startPictureInPicture() }
+            else { Downloads.shared.lastError = L("지금은 작은 창을 켤 수 없어요", "Can't start Picture in Picture right now") }
+        }
+    }
+    nonisolated func pictureInPictureController(_ c: AVPictureInPictureController, failedToStartPictureInPictureWithError error: any Error) {
+        let why = error.localizedDescription
+        Task { @MainActor in
+            guard self.userRequested else { return }
+            self.userRequested = false
+            Downloads.shared.lastError = why
+        }
+    }
 
     private func startIfPlaying() {
+        userRequested = false
         guard let v = visible, let p = v.pl.player, p.rate > 0, v.pip?.isPictureInPictureActive != true else { return }
+        leftApp = true
         v.pip?.startPictureInPicture()
+    }
+
+    private func returnToApp() {
+        guard leftApp else { return }
+        leftApp = false
+        reattach()
+        Task { @MainActor in
+            // 나갔다가 바로 돌아오면 작은 창이 아직 뜨는 중일 수 있어 한 번 더 본다
+            for _ in 0..<2 {
+                for v in layers.compactMap(\.v) where v.pip?.isPictureInPictureActive == true { v.pip?.stopPictureInPicture() }
+                try? await Task.sleep(for: .milliseconds(700))
+                guard UIApplication.shared.applicationState == .active else { return }
+            }
+        }
     }
 
     private func detachIfNeeded() {
@@ -135,6 +227,19 @@ struct CommentRow: View {
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(300))
             self.detachIfNeeded()
+        }
+    }
+}
+
+/// 영상이 재생되는 동안에는 화면이 꺼지지 않게 (저전력 모드는 30초면 꺼 버린다). 멈추거나 닫으면 원래대로
+@MainActor enum KeepAwake {
+    private static var playing = Set<ObjectIdentifier>()
+    static func watch(_ p: AVPlayer) -> NSKeyValueObservation {
+        p.observe(\.timeControlStatus) { p, _ in
+            Task { @MainActor in
+                if p.timeControlStatus == .paused { playing.remove(ObjectIdentifier(p)) } else { playing.insert(ObjectIdentifier(p)) }
+                UIApplication.shared.isIdleTimerDisabled = !playing.isEmpty
+            }
         }
     }
 }
@@ -178,13 +283,24 @@ final class ShortsModel {
     let av = AVPlayer()
     var currentID: String?
     var paused = false
+    /// 화면에 안 보이는 중. 주소를 받아온 뒤에 혼자 재생을 시작하지 않게 막는다
+    @ObservationIgnored var hidden = false
     var quality: Int? { didSet { if oldValue != quality, let id = currentID { currentID = nil; show(id) } } }
     var heights: [Int] = []
     @ObservationIgnored private var queries: [String] = []
     @ObservationIgnored private var loopObs: Any?
     @ObservationIgnored private var urls: [String: URL] = [:]
 
+    @ObservationIgnored private var awake: NSKeyValueObservation?
     init() {
+        awake = KeepAwake.watch(av)
+        NotificationCenter.default.addObserver(forName: InnerTube.networkChanged, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.urls = [:]
+                if let id = self.currentID, !self.hidden, !self.paused { self.currentID = nil; self.show(id) }
+            }
+        }
         loopObs = NotificationCenter.default.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: nil, queue: .main) { [weak self] n in
             MainActor.assumeIsolated {
                 guard let self, (n.object as? AVPlayerItem) === self.av.currentItem else { return }
@@ -220,19 +336,21 @@ final class ShortsModel {
         Task {
             let u: URL?
             if let c = urls[id] { u = c } else {
-                let root = await InnerTube.player(videoID: id)
-                u = ((root?["streamingData"] as? [String: Any])?["hlsManifestUrl"] as? String).flatMap(URL.init(string:))
+                u = await InnerTube.player(videoID: id, needHLS: true).flatMap(InnerTube.videoURL)
                 urls[id] = u
             }
             guard currentID == id, let u else { return }
             let hs = await InnerTube.heights(of: u)
             let src = await InnerTube.bestHLS(u, maxHeight: quality)
-            guard currentID == id else { return }
+            guard currentID == id, !hidden else { if currentID == id { currentID = nil }; return }
             heights = hs
             try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
-            let item = AVPlayerItem(url: src)
+            let item = HLSMaster.shared.item(for: src)
+            av.appliesMediaSelectionCriteriaAutomatically = false
+            await InnerTube.applyTracks(item)   // 원본 음성
+            guard currentID == id, !hidden else { if currentID == id { currentID = nil }; return }
             av.replaceCurrentItem(with: item)
-            av.play()
+            if !paused { av.play() }
             if src != u {
                 // 고쳐 만든 목록이 안 열리면 원래 주소로
                 for _ in 0..<40 {
@@ -243,7 +361,7 @@ final class ShortsModel {
                 }
                 guard currentID == id, av.currentItem === item, item.status != .readyToPlay else { return }
                 av.replaceCurrentItem(with: AVPlayerItem(url: u))
-                av.play()
+                if !hidden, !paused { av.play() }
             }
         }
         if let i = items.firstIndex(where: { $0.id == id }), i >= items.count - 4 { more() }
@@ -251,7 +369,7 @@ final class ShortsModel {
 
     func togglePause() { paused.toggle(); paused ? av.pause() : av.play() }
     func hide() { if !paused, av.rate > 0 { av.pause() } }
-    func stop() { av.pause(); try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default) }
+    func stop() { hidden = true; av.pause(); try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default) }
 }
 
 struct ShortsView: View {
@@ -259,6 +377,7 @@ struct ShortsView: View {
     @Environment(Store.self) private var store
     @Environment(\.dismiss) private var dismiss
     var embedded = false          // 탭으로 쓸 때: 뒤로가기 없음
+    var seed: [YTShort] = []      // 채널에서 고른 쇼츠부터 볼 때
     @State private var model = ShortsModel()
     @State private var position: String?
     @State private var commentsFor: YTShort?
@@ -290,12 +409,17 @@ struct ShortsView: View {
         .overlay { if model.items.isEmpty { ProgressView().tint(.white) } }
         .sheet(item: $commentsFor) { s in CommentsSheet(videoID: s.id) }
         .onAppear {
+            model.hidden = false
             if player.isPlaying { player.togglePlay() }
+            if model.items.isEmpty, !seed.isEmpty { model.items = seed }
+            // 주소를 받는 사이에 나갔다 돌아온 경우
+            if model.currentID == nil, let f = model.items.first { model.show(f.id) }
             model.start(artists: store.artists.map(\.name))
         }
         .onDisappear { model.stop() }
         // 음악이나 유튜브 영상을 틀면 쇼츠는 멈춘다
         .onChange(of: player.isPlaying) { _, p in if p { model.hide(); model.paused = true } }
+        .onChange(of: player.current?.id) { _, id in if id != nil { model.hide(); model.paused = true } }
         .onChange(of: WatchState.shared.item?.track.id) { _, id in if id != nil { model.hide(); model.paused = true } }
         .statusBarHidden(!embedded)
     }

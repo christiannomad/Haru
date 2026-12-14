@@ -12,6 +12,8 @@ struct PlayerBar: View {
     @State private var width: CGFloat = 1000
     /// 창이 좁으면(창 조절 앱으로 반쪽 등) 두 줄짜리 작은 바로
     private var compact: Bool { width < 700 }
+    /// 유튜브 영상을 보는 중 — 노래용 버튼 대신 영상용 버튼을 둔다
+    private var isVideo: Bool { player.videoSession && player.mode == .video && player.current != nil }
 
     var body: some View {
         GlassEffectContainer(spacing: 12) {
@@ -22,7 +24,7 @@ struct PlayerBar: View {
                             info(art: 40)
                             heart
                             Spacer(minLength: 6)
-                            TransportControls()
+                            TransportControls(skip: isVideo)
                             Spacer(minLength: 6)
                             extras
                         }
@@ -39,7 +41,7 @@ struct PlayerBar: View {
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         VStack(spacing: 6) {
-                            TransportControls()
+                            TransportControls(skip: isVideo)
                             ProgressBar()
                         }
                         .frame(minWidth: 280, maxWidth: 520)
@@ -64,7 +66,16 @@ struct PlayerBar: View {
         Button { if player.current != nil { showNowPlaying.toggle() } } label: {
             HStack(spacing: 10) {
                 if let t = player.current {
-                    Artwork(track: t, size: art, large: true, corner: art > 44 ? 12 : 9)
+                    Group {
+                        if isVideo {
+                            // 영상은 16:9 썸네일 전체가 보이게
+                            VideoThumb(track: t).id(t.id)
+                                .frame(width: art * 16 / 9, height: art)
+                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        } else {
+                            Artwork(track: t, size: art, large: true, corner: art > 44 ? 12 : 9)
+                        }
+                    }
                         .shadow(color: .black.opacity(0.35), radius: 6, y: 3)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(t.title).font(compact ? .callout.weight(.semibold) : .body.weight(.semibold)).lineLimit(1)
@@ -100,28 +111,43 @@ struct PlayerBar: View {
 
     private var extras: some View {
         HStack(spacing: compact ? 12 : 14) {
-            Button { player.toggleShuffle() } label: {
-                Image(systemName: "shuffle")
-                    .foregroundStyle(player.shuffleOn ? Color.accentColor : .secondary)
-            }
-            .buttonStyle(.plain)
-            .keyboardShortcut("s", modifiers: .command)
-            .help("셔플 (⌘S)")
+            if isVideo {
+                Button { player.toggleCaptions() } label: {
+                    Image(systemName: player.subtitle == nil ? "captions.bubble" : "captions.bubble.fill")
+                        .foregroundStyle(player.subtitle == nil ? Color.secondary : Color.accentColor)
+                }
+                .buttonStyle(.plain)
+                .disabled(player.video?.subtitles.isEmpty ?? true)
+                .help(player.video?.subtitles.isEmpty ?? true ? "자막 없음" : "자막 (⇧C)")
 
-            Button { player.cycleRepeat() } label: {
-                Image(systemName: player.repeatMode.symbol)
-                    .foregroundStyle(player.repeatMode == .off ? .secondary : Color.accentColor)
-            }
-            .buttonStyle(.plain)
-            .help("반복")
+                SettingsMenu().buttonStyle(.plain).foregroundStyle(.secondary)
+            } else {
+                Button { player.toggleShuffle() } label: {
+                    Image(systemName: "shuffle")
+                        .foregroundStyle(player.shuffleOn ? Color.accentColor : .secondary)
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut("s", modifiers: .command)
+                .help("셔플 (⌘S)")
 
-            Button { showLyrics.toggle() } label: {
-                Image(systemName: "quote.bubble.fill")
-                    .foregroundStyle(showLyrics ? Color.accentColor : .secondary)
+                Button { player.cycleRepeat() } label: {
+                    Image(systemName: player.repeatMode.symbol)
+                        .foregroundStyle(player.repeatMode == .off ? .secondary : Color.accentColor)
+                }
+                .buttonStyle(.plain)
+                .help("반복")
             }
-            .buttonStyle(.plain)
-            .keyboardShortcut("l", modifiers: .command)
-            .help("가사 (⌘L)")
+
+            // 영상에서도 가사 칸이 열려 있으면 닫을 수 있게 남긴다
+            if !isVideo || showLyrics {
+                Button { showLyrics.toggle() } label: {
+                    Image(systemName: "quote.bubble.fill")
+                        .foregroundStyle(showLyrics ? Color.accentColor : .secondary)
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut("l", modifiers: .command)
+                .help("가사 (⌘L)")
+            }
 
             Button { if player.current != nil { showNowPlaying.toggle() } } label: {
                 Image(systemName: showNowPlaying ? "chevron.down" : "chevron.up")
@@ -136,13 +162,23 @@ struct PlayerBar: View {
 struct TransportControls: View {
     @Environment(Player.self) private var player
     var large = false
+    /// 영상용 10초 앞뒤 버튼
+    var skip = false
 
     var body: some View {
-        HStack(spacing: large ? 34 : 22) {
+        HStack(spacing: large ? 34 : skip ? 18 : 22) {
             Button { player.previous() } label: {
                 Image(systemName: "backward.fill").font(large ? .title2 : .title3)
             }
             .buttonStyle(.plain)
+
+            if skip {
+                Button { player.seek(to: max(0, player.currentTime - 10)) } label: {
+                    Image(systemName: "gobackward.10").font(.title3)
+                }
+                .buttonStyle(.plain)
+                .help("10초 뒤로 (j)")
+            }
 
             Button { player.togglePlay() } label: {
                 ZStack {
@@ -158,6 +194,14 @@ struct TransportControls: View {
                 .glassEffect(.regular.tint(Color.primary.opacity(0.12)).interactive(), in: .circle)
             }
             .buttonStyle(.plain)
+
+            if skip {
+                Button { player.seek(to: min(max(player.duration - 0.5, 0), player.currentTime + 10)) } label: {
+                    Image(systemName: "goforward.10").font(.title3)
+                }
+                .buttonStyle(.plain)
+                .help("10초 앞으로 (l)")
+            }
 
             Button { player.next() } label: {
                 Image(systemName: "forward.fill").font(large ? .title2 : .title3)
@@ -225,8 +269,7 @@ struct UpNextList: View {
 
     var body: some View {
         ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(spacing: 2) {
+            List {
                     ForEach(Array(player.queue.enumerated()), id: \.offset) { i, t in
                         Button { player.jump(to: i) } label: {
                             HStack(spacing: 10) {
@@ -253,11 +296,14 @@ struct UpNextList: View {
                                       removeFromQueue: i != player.index ? { player.removeFromQueue(at: i) } : nil)
                         }
                         .id(i)
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(EdgeInsets(top: 1, leading: 0, bottom: 1, trailing: 0))
                     }
-                }
-                .padding(.horizontal, 8)
-                .padding(.bottom, 10)
+                    .onMove { player.moveInQueue(from: $0, to: $1) }
             }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
             .onAppear { if let i = player.index { proxy.scrollTo(i, anchor: .center) } }
         }
     }

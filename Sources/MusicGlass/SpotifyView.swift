@@ -184,7 +184,7 @@ struct SpotifyView: View {
         let _ = account.likeSyncTick
         HStack(spacing: 10) {
             Toggle(isOn: Binding(get: { account.likeSync }, set: { account.likeSync = $0 })) {
-                Text("MusicGlass에서 누른 하트를 스포티파이 좋아요에도 반영")
+                Text("Haru에서 누른 하트를 스포티파이 좋아요에도 반영")
             }
             .toggleStyle(.switch).controlSize(.small)
             if account.likeSync && !account.canWriteLibrary {
@@ -236,15 +236,18 @@ struct SpotifyView: View {
         .buttonStyle(.plain)
     }
 
-    @ViewBuilder private func cover(_ url: String?) -> some View {
-        ZStack {
-            Rectangle().fill(.quaternary)
-            if let s = url, let u = URL(string: s) {
-                AsyncImage(url: u) { img in img.resizable().scaledToFill() } placeholder: { Color.clear }
-            } else {
-                Image(systemName: "music.note").font(.title).foregroundStyle(.secondary)
+    // 사진은 overlay 로 얹어야 가로로 긴 커버가 칸 크기를 늘리지 않는다 (옆 카드와 겹침 방지)
+    private func cover(_ url: String?) -> some View {
+        Rectangle().fill(.quaternary)
+            .overlay {
+                if let s = url, let u = URL(string: s) {
+                    AsyncImage(url: u) { img in img.resizable().scaledToFill() } placeholder: { Color.clear }
+                        .allowsHitTesting(false)
+                } else {
+                    Image(systemName: "music.note").font(.title).foregroundStyle(.secondary)
+                }
             }
-        }
+            .clipped()
     }
 
     // MARK: 재생목록 화면

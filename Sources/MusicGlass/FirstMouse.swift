@@ -1,8 +1,8 @@
 import AppKit
 import ObjectiveC
 
-/// 다른 앱을 쓰다가 MusicGlass 창을 눌렀을 때, 첫 클릭이 창만 앞으로 가져오고 끝나지 않고
-/// 누른 버튼·영상에도 바로 먹게 한다 (macOS "first mouse").
+/// 비활성 창의 클릭도 앱까지 전달되게 한다 (macOS "first mouse").
+/// 그 첫 클릭을 실제로 누를지 버릴지는 아래 ClickGuard 가 정한다.
 enum FirstMouse {
     private static let imp: IMP = imp_implementationWithBlock({ (_: NSView, _: NSEvent?) -> Bool in true } as @convention(block) (NSView, NSEvent?) -> Bool)
     /// SwiftUI 쪽 뷰 클래스는 창이 뜬 뒤에야 로드되는 게 있어서 몇 번 더 적용한다
@@ -37,5 +37,42 @@ enum FirstMouse {
             k = class_getSuperclass(cur)
         }
         return false
+    }
+}
+
+/// 다른 곳(다른 앱·메뉴 막대·위젯)을 눌렀다가 돌아오면 첫 클릭은 앱을 앞으로 가져오기만 한다.
+/// (영상 위를 눌러 돌아올 때 멈춰 버리지 않게) 두 번째 클릭부터 눌린다.
+@MainActor
+enum ClickGuard {
+    private static var away = false
+    private static var monitors: [Any] = []
+
+    static func install() {
+        guard monitors.isEmpty else { return }
+        // 다른 앱·메뉴 막대·제어 센터로 간 클릭
+        if let m = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown], handler: { _ in
+            MainActor.assumeIsolated { away = true }
+        }) { monitors.append(m) }
+        // ⌘Tab 처럼 클릭 없이 다른 앱으로 간 경우
+        NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { away = true }
+        }
+        if let m = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown, handler: { e in
+            MainActor.assumeIsolated { handle(e) }
+        }) { monitors.append(m) }
+    }
+
+    private static func handle(_ e: NSEvent) -> NSEvent? {
+        guard let w = e.window else { return e }
+        // 우리 앱의 메뉴 막대 아이콘·다이내믹 아일랜드: 그대로 눌리고, 그다음 본 창 클릭은 앞으로 가져오기만
+        if w.level.rawValue >= NSWindow.Level.statusBar.rawValue { away = true; return e }
+        guard away, w.canBecomeMain else { return e }
+        away = false
+        // 닫기·최소화·확대 버튼은 바로 눌리게
+        let buttons = [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton].compactMap { w.standardWindowButton($0) }
+        if buttons.contains(where: { $0.convert($0.bounds, to: nil).contains(e.locationInWindow) }) { return e }
+        NSApp.activate(ignoringOtherApps: true)
+        w.makeKeyAndOrderFront(nil)
+        return nil
     }
 }

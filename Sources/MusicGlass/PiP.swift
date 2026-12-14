@@ -50,13 +50,6 @@ final class PiPWindow {
 
     // MARK: 크기 조절 (모서리 손잡이 · 작게/중간/크게 · 트랙패드 핀치)
 
-    private var resizeStart: (mouse: NSPoint, frame: NSRect)?
-    func beginResize() { if let p = panel { resizeStart = (NSEvent.mouseLocation, p.frame) } }
-    func resizeByDrag() {
-        guard let st = resizeStart else { return }
-        setWidth(st.frame.width + (NSEvent.mouseLocation.x - st.mouse.x), from: st.frame)
-    }
-    func endResize() { resizeStart = nil }
     /// 왼쪽 위 모서리는 고정하고 가로 폭을 바꾼다 (비율 유지)
     func setWidth(_ width: CGFloat, from base: NSRect? = nil) {
         guard let p = panel else { return }
@@ -72,7 +65,6 @@ final class PiPWindow {
 struct PiPContent: View {
     @Environment(Player.self) private var player
     @State private var hover = false
-    @State private var resizing = false
     @State private var pinchBase: CGFloat?
     private var currentWidth: CGFloat { PiPWindow.shared.currentWidth }
     private var subtitleText: String? {
@@ -132,8 +124,8 @@ struct PiPContent: View {
                     Button { player.seek(to: min(player.duration, player.currentTime + 10)) } label: { Image(systemName: "goforward.10").font(.title2) }
                 }
             }
-            // 크기: 작게 · 중간 · 크게 + 오른쪽 아래 모서리를 끌어서 자유롭게
-            if hover || resizing {
+            // 크기: 작게 · 중간 · 크게
+            if hover {
                 VStack {
                     Spacer()
                     HStack(spacing: 6) {
@@ -144,19 +136,6 @@ struct PiPContent: View {
                                     .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 6))
                             }.help("크기 \(label)")
                         }
-                        Image(systemName: "arrow.up.left.and.arrow.down.right")
-                            .rotationEffect(.degrees(90))
-                            .font(.system(size: 12, weight: .bold))
-                            .frame(width: 34, height: 34)
-                            .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 8))
-                            .contentShape(Rectangle())
-                            .help("끌어서 크기 조절")
-                            .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
-                                .onChanged { _ in
-                                    if !resizing { resizing = true; PiPWindow.shared.beginResize() }
-                                    PiPWindow.shared.resizeByDrag()
-                                }
-                                .onEnded { _ in resizing = false; PiPWindow.shared.endResize() })
                     }
                     .padding(8)
                 }

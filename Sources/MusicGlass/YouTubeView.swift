@@ -1,4 +1,5 @@
 import SwiftUI
+import AVFoundation
 import AppKit
 
 /// 사이드바 "YouTube": 일반 유튜브 영상 전용 공간.
@@ -41,7 +42,7 @@ struct YouTubeView: View {
             var g = SeededGen(seed: mixSeed)
             return (account.recommended + account.liked.shuffled(using: &g).prefix(12) + library.videoRecent.prefix(12)).uniquedByIDMac().shuffled(using: &g)
         case .recommended: return account.recommended
-        case .history: return (library.videoRecent + account.history).uniquedByIDMac()
+        case .history: return (account.history + library.videoRecent).uniquedByIDMac()
         case .liked: return account.liked
         case .local: return library.videoRecent
         case .playlists: return playlistItems
@@ -55,7 +56,7 @@ struct YouTubeView: View {
                     Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.secondary)
                 }
                 if !lastQuery.isEmpty {
-                    // 검색 결과: 유튜브처럼 큰 썸네일 + 오른쪽 글자 목록
+                    // 검색 결과: 홈과 같은 격자
                     HStack {
                         Text("‘\(lastQuery)’ 검색 결과").font(.title3.weight(.bold))
                         if loading { ProgressView().controlSize(.small) }
@@ -63,15 +64,14 @@ struct YouTubeView: View {
                         Button("검색 닫기") { query = ""; lastQuery = ""; results = [] }.buttonStyle(.plain).foregroundStyle(.secondary)
                     }
                     if results.isEmpty && !loading { Text("영상을 찾지 못했어요.").foregroundStyle(.secondary) }
-                    LazyVStack(alignment: .leading, spacing: 16) {
+                    LazyVGrid(columns: columns, alignment: .leading, spacing: 34) {
                         ForEach(Array(results.enumerated()), id: \.element.id) { i, t in
-                            SearchResultRow(track: t) { player.playVideos(results, startAt: i) }
+                            VideoCard(track: t) { player.playVideos(results, startAt: i) }
                                 .contextMenu { videoMenu(t, list: results, i: i) }
                         }
                     }
                 } else {
                     if !account.connected || account.error != nil { accountBar }
-                    chipBar
                     if chip == .playlists && openPlaylist == nil {
                         playlistGrid
                     } else {
@@ -105,22 +105,52 @@ struct YouTubeView: View {
         }
         .background(Self.bg)
         .scrollContentBackground(.hidden)
+        // 검색창·칩은 고정 머리: 썸네일은 이 경계에서 잘린다
+        .safeAreaInset(edge: .top, spacing: 0) { header }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.plainText, .text, .data]) { r in
             if case .success(let url) = r {
                 do { try account.connect(from: url) } catch { account.error = error.localizedDescription }
             }
         }
         .task { await account.refresh(); await account.refreshHome() }
-        .searchable(text: $query, placement: .toolbar, prompt: "YouTube 영상 검색")
-        .onSubmit(of: .search) {
-            Task { await run(force: true) }
-            DispatchQueue.main.async { NSApp.keyWindow?.makeFirstResponder(nil) }
-        }
+        .task(id: chip) { if chip == .history { await account.refreshHistory() } }
+        // 화면이 열릴 때 검색창이 키보드를 가져가지 않게 (스페이스 = 재생/일시정지)
+        .onAppear { DispatchQueue.main.async { NSApp.keyWindow?.makeFirstResponder(nil) } }
         .task(id: query) {
             try? await Task.sleep(for: .milliseconds(800))
             guard !Task.isCancelled else { return }
             await run(force: false)
         }
+    }
+
+    // MARK: 고정 머리
+
+    private var header: some View {
+        VStack(spacing: 12) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                TextField("YouTube 영상 검색", text: $query)
+                    .textFieldStyle(.plain)
+                    .onSubmit {
+                        Task { await run(force: true) }
+                        DispatchQueue.main.async { NSApp.keyWindow?.makeFirstResponder(nil) }
+                    }
+                if !query.isEmpty {
+                    Button { query = ""; lastQuery = ""; results = [] } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.plain).foregroundStyle(.secondary).help("검색 지우기")
+                }
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 34)
+            .frame(maxWidth: 560)
+            .background(Self.chipBG, in: Capsule())
+            if lastQuery.isEmpty { chipBar }
+        }
+        .padding(.horizontal, 24)
+        .padding(.top, 8)
+        .padding(.bottom, 12)
+        .frame(maxWidth: .infinity)
+        .background(Self.bg.ignoresSafeArea(edges: .top))
     }
 
     // MARK: 칩 · 메뉴
@@ -357,7 +387,8 @@ struct YouTubeView: View {
         error = nil
         defer { loading = false }
         do {
-            let found = try await YTDLP.search(q)
+            var found = await YTWeb.videos(q)
+            if found.isEmpty { found = try await YTDLP.search(q) }
             guard q == lastQuery else { return }
             results = found
         } catch {
@@ -379,7 +410,7 @@ struct VideoCard: View {
             VStack(alignment: .leading, spacing: 12) {
                 VideoThumbFramed(track: track, radius: hover ? 0 : 12)
                 HStack(alignment: .top, spacing: 12) {
-                    ChannelBadge(name: track.channel ?? track.artist, size: 36)
+                    ChannelBadge(name: track.channel ?? track.artist, videoID: track.id, size: 36)
                     VStack(alignment: .leading, spacing: 4) {
                         Text(track.title).font(.system(size: 15, weight: .semibold)).lineLimit(2)
                             .multilineTextAlignment(.leading).foregroundStyle(Color.primary)
@@ -394,37 +425,6 @@ struct VideoCard: View {
         .buttonStyle(.plain)
         .onHover { hover = $0 }
         .animation(.easeOut(duration: 0.2), value: hover)
-        .task(id: track.id) {
-            // 스크롤로 휙 지나가는 카드는 요청하지 않는다 (0.5초 이상 화면에 있을 때만)
-            guard track.id.count == 11 else { return }
-            try? await Task.sleep(for: .milliseconds(500))
-            guard !Task.isCancelled else { return }
-            meta = await InnerTube.metaLine(videoID: track.id)
-        }
-    }
-}
-
-/// 검색 결과 한 줄 (왼쪽 큰 썸네일, 오른쪽 제목·채널)
-struct SearchResultRow: View {
-    let track: Track
-    let action: () -> Void
-    @State private var meta: String?
-    var body: some View {
-        Button(action: action) {
-            HStack(alignment: .top, spacing: 16) {
-                VideoThumbFramed(track: track, radius: 12).frame(width: 360)
-                VStack(alignment: .leading, spacing: 10) {
-                    Text(track.title).font(.system(size: 18, weight: .regular)).lineLimit(2).foregroundStyle(Color.primary).multilineTextAlignment(.leading)
-                    HStack(spacing: 8) {
-                        ChannelBadge(name: track.channel ?? track.artist, size: 24)
-                        Text(cleanChannel(track.channel ?? track.artist)).font(.system(size: 13)).foregroundStyle(Color.secondary)
-                    }
-                    if let m = meta { Text(m).font(.system(size: 13)).foregroundStyle(Color.secondary) }
-                }
-                Spacer(minLength: 0)
-            }
-            .contentShape(Rectangle())
-        }.buttonStyle(.plain)
         .task(id: track.id) {
             // 스크롤로 휙 지나가는 카드는 요청하지 않는다 (0.5초 이상 화면에 있을 때만)
             guard track.id.count == 11 else { return }
@@ -471,16 +471,33 @@ struct VideoThumbFramed: View {
     }
 }
 
-/// 채널 동그라미 (사진이 없어서 첫 글자 + 이름에서 뽑은 색)
+/// 채널 동그라미: 프로필 사진. 받기 전이나 못 받으면 첫 글자 + 이름에서 뽑은 색
 struct ChannelBadge: View {
     let name: String
+    var videoID: String = ""
     var size: CGFloat = 36
+    @State private var avatar: URL?
     var body: some View {
         let n = cleanChannel(name)
         let hue = Double(n.unicodeScalars.reduce(0) { ($0 &* 31 &+ Int($1.value)) % 360 }) / 360
         Circle().fill(Color(hue: hue, saturation: 0.55, brightness: 0.65))
             .frame(width: size, height: size)
             .overlay(Text(String(n.prefix(1)).uppercased()).font(.system(size: size * 0.45, weight: .semibold)).foregroundStyle(.white))
+            .overlay {
+                if let avatar {
+                    AsyncImage(url: avatar) { $0.resizable().scaledToFill() } placeholder: { Color.clear }
+                        .clipShape(Circle())
+                }
+            }
+            .task(id: videoID) {
+                let key = name.isEmpty ? videoID : name
+                avatar = InnerTube.savedAvatar(key)
+                guard avatar == nil else { return }
+                // 스크롤로 휙 지나가는 카드는 요청하지 않는다
+                try? await Task.sleep(for: .milliseconds(400))
+                guard !Task.isCancelled else { return }
+                avatar = await InnerTube.channelAvatar(videoID: videoID, channel: name)
+            }
     }
 }
 
@@ -528,6 +545,23 @@ struct VideoThumb: View {
 /// 영상을 다운로드 폴더에 저장하고, 끝나면 Finder 에서 보여 준다
 @MainActor enum VideoDownloads {
     static var busy: Set<String> = []
+    struct Item: Identifiable { let id: String; let title: String; let url: URL; let date: Date; let size: Int }
+
+    /// 다운로드 폴더에서 이 앱이 받은 영상("제목 [영상ID].mp4")을 최신순으로
+    static func list() -> [Item] {
+        let dir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
+        let keys: [URLResourceKey] = [.contentModificationDateKey, .addedToDirectoryDateKey, .fileSizeKey]
+        let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: keys)) ?? []
+        return files.compactMap { u -> Item? in
+            let name = u.lastPathComponent
+            guard let r = name.range(of: #" \[[A-Za-z0-9_-]{11}\]\.mp4$"#, options: .regularExpression) else { return nil }
+            let v = try? u.resourceValues(forKeys: Set(keys))
+            return Item(id: String(name[r].dropFirst(2).dropLast(5)), title: String(name[..<r.lowerBound]), url: u,
+                        date: v?.addedToDirectoryDate ?? v?.contentModificationDate ?? .distantPast, size: v?.fileSize ?? 0)
+        }
+        .sorted { $0.date > $1.date }
+    }
+    static func file(for id: String) -> URL? { list().first { $0.id == id }?.url }
     static func start(_ t: Track) {
         guard !busy.contains(t.id) else { return }
         busy.insert(t.id)
@@ -535,6 +569,67 @@ struct VideoThumb: View {
             defer { busy.remove(t.id) }
             if let u = try? await YTDLP.downloadVideo(for: t) { NSWorkspace.shared.activateFileViewerSelecting([u]) }
             else { NSSound.beep() }
+        }
+    }
+}
+
+/// 사이드바 "다운로드한 영상": 받아 둔 영상을 앱에서 바로 본다
+struct DownloadedVideosView: View {
+    @Environment(Player.self) private var player
+    @State private var items: [VideoDownloads.Item] = []
+    @State private var durations: [String: Double] = [:]
+    private let columns = [GridItem(.adaptive(minimum: 290, maximum: 420), spacing: 16, alignment: .top)]
+
+    private var tracks: [Track] {
+        items.map { Track(id: $0.id, title: $0.title, artist: "", duration: durations[$0.id], channel: nil) }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                Text("다운로드한 영상").font(.system(size: 30, weight: .bold))
+                if items.isEmpty {
+                    Text("영상에서 오른쪽 클릭 → \"영상 다운로드\"로 받으면 여기에 모여요.")
+                        .foregroundStyle(.secondary).frame(maxWidth: .infinity).padding(40)
+                }
+                let list = tracks
+                LazyVGrid(columns: columns, alignment: .leading, spacing: 34) {
+                    ForEach(Array(items.enumerated()), id: \.element.id) { i, item in
+                        Button { player.playVideos(list, startAt: i) } label: {
+                            VStack(alignment: .leading, spacing: 10) {
+                                VideoThumbFramed(track: list[i])
+                                Text(item.title).font(.system(size: 15, weight: .semibold)).lineLimit(2)
+                                    .multilineTextAlignment(.leading)
+                                Text("\(ByteCountFormatter.string(fromByteCount: Int64(item.size), countStyle: .file)) · \(item.date.formatted(date: .abbreviated, time: .omitted))")
+                                    .font(.system(size: 13)).foregroundStyle(.secondary)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu {
+                            Button("Finder에서 보기", systemImage: "folder") { NSWorkspace.shared.activateFileViewerSelecting([item.url]) }
+                            Button("휴지통으로 이동", systemImage: "trash", role: .destructive) {
+                                try? FileManager.default.trashItem(at: item.url, resultingItemURL: nil)
+                                reload()
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 24)
+            .padding(.top, 16)
+            .padding(.bottom, ContentView.barSpace)
+        }
+        .onAppear { reload() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in reload() }
+    }
+
+    private func reload() {
+        items = VideoDownloads.list()
+        Task {
+            for item in items where durations[item.id] == nil {
+                if let d = try? await AVURLAsset(url: item.url).load(.duration).seconds, d.isFinite { durations[item.id] = d }
+            }
         }
     }
 }

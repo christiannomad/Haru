@@ -44,7 +44,11 @@ enum Lyrics {
     static func fetch(for track: Track) async -> LyricsResult {
         if let spicy = await SpicyLyrics.fetch(for: track), !spicy.synced.isEmpty || spicy.plain != nil { return spicy }
         var r = await fetchLRCLIB(for: track)
-        if !r.synced.isEmpty || r.plain != nil { r.source = "LRCLIB"; return r }
+        if !r.synced.isEmpty { r.source = "LRCLIB"; return r }
+        // LRCLIB에 싱크 가사가 없으면 NetEase (국내 힙합·신곡이 더 많이 올라 있다)
+        let lines = await fetchNetEase(for: track)
+        if !lines.isEmpty { return LyricsResult(synced: lines, plain: nil, source: "NetEase") }
+        if r.plain != nil { r.source = "LRCLIB"; return r }
         // 가사 DB에 없으면 유튜브 자막(직접 단 가사 자막 > 자동 자막)으로
         if let c = await CaptionLyrics.fetch(for: track) { return c }
         return r
@@ -71,52 +75,146 @@ enum Lyrics {
             for v in variants { queries.append([.init(name: "track_name", value: v), .init(name: "artist_name", value: artist)]) }
         }
         for v in variants { queries.append([.init(name: "q", value: "\(v) \(artist)")]) }
+        // 가수 이름이 다른 표기(키드밀리 ↔ Kid Milli)로 올라 있는 경우가 있어 제목만으로도 찾는다
+        for v in variants { queries.append([.init(name: "q", value: v)]) }
 
-        for q in queries {
-            var comps = URLComponents(string: "https://lrclib.net/api/search")!
-            comps.queryItems = q
-            guard let url = comps.url else { continue }
-            var req = URLRequest(url: url)
-            req.setValue("MusicGlass/1.0 (personal macOS player)", forHTTPHeaderField: "User-Agent")
-            req.timeoutInterval = 10
-            guard let (data, _) = try? await URLSession.shared.data(for: req),
-                  let items = try? JSONDecoder().decode([Item].self, from: data), !items.isEmpty else { continue }
-
-            let ranked = items.filter { closeEnough($0, track) }.sorted { a, b in score(a, track) > score(b, track) }
-            if let best = ranked.first(where: { $0.syncedLyrics?.isEmpty == false }),
-               let synced = best.syncedLyrics {
-                return LyricsResult(synced: parse(synced), plain: best.plainLyrics)
+        // 한꺼번에 물어본다. 하나씩 차례로 물으면 VPN 에서 수십 초가 걸린다.
+        // 길이까지 거의 같은 싱크 가사가 나오면 나머지는 기다리지 않는다.
+        var found: [Item] = []
+        await withTaskGroup(of: [Item].self) { group in
+            for q in queries { group.addTask { await search(q) } }
+            for await items in group {
+                let ok = items.filter { closeEnough($0, track) }
+                found += ok
+                if ok.contains(where: { $0.syncedLyrics?.isEmpty == false && gap($0, track) <= 2 && artistMatches($0, track) }) { group.cancelAll(); break }
             }
-            if let plain = ranked.first(where: { $0.plainLyrics?.isEmpty == false })?.plainLyrics {
-                return LyricsResult(synced: [], plain: plain)
+        }
+        // 가수까지 맞는 가사가 있으면 제목만 같은 것은 버린다 (다른 나라의 동명곡 가사가 붙지 않게)
+        let same = found.filter { artistMatches($0, track) && ($0.syncedLyrics?.isEmpty == false || $0.plainLyrics?.isEmpty == false) }
+        let ranked = (same.isEmpty ? found : same).sorted { score($0, track) > score($1, track) }
+        // 길이가 비슷한 판이 여러 개면, 첫 가사가 나오는 시각이 가운데인 판 (혼자 어긋난 잘못 올라온 판을 거른다)
+        let timed = ranked.filter { $0.syncedLyrics?.isEmpty == false }
+        if let first = timed.first {
+            let close = timed.filter { gap($0, track) <= gap(first, track) + 1 }
+                .map { (item: $0, lines: parse($0.syncedLyrics ?? "")) }
+                .filter { !$0.lines.isEmpty }
+                .sorted { start($0.lines) < start($1.lines) }
+            if !close.isEmpty {
+                let pick = close[close.count / 2]
+                return LyricsResult(synced: pick.lines, plain: pick.item.plainLyrics)
             }
+        }
+        if let plain = ranked.first(where: { $0.plainLyrics?.isEmpty == false })?.plainLyrics {
+            return LyricsResult(synced: [], plain: plain)
         }
         return LyricsResult()
     }
 
+    // MARK: NetEase (music.163.com) — 곡 제목·가수 이름만 보낸다
+
+    private static func netEase(_ url: String) async -> [String: Any]? {
+        guard let u = URL(string: url) else { return nil }
+        var req = URLRequest(url: u)
+        req.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
+        req.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+        req.timeoutInterval = 7
+        guard let (d, _) = try? await URLSession.shared.data(for: req) else { return nil }
+        return (try? JSONSerialization.jsonObject(with: d)) as? [String: Any]
+    }
+
+    static func fetchNetEase(for track: Track) async -> [LyricLine] {
+        let title = cleanTitle(track.title).replacingOccurrences(of: #"\s*[\(\[].*$"#, with: "", options: .regularExpression)
+        let artist = track.artist.components(separatedBy: ",").first?.trimmingCharacters(in: .whitespaces) ?? ""
+        let core = normalizeForMatch(title)
+        var comps = URLComponents(string: "https://music.163.com/api/search/get")!
+        comps.queryItems = [.init(name: "s", value: "\(title) \(artist)"), .init(name: "type", value: "1"), .init(name: "limit", value: "10")]
+        guard !core.isEmpty, let url = comps.url, let root = await netEase(url.absoluteString),
+              let songs = (root["result"] as? [String: Any])?["songs"] as? [[String: Any]] else { return [] }
+        let keys = artist.components(separatedBy: CharacterSet(charactersIn: "()")).map(normalizeForMatch).filter { !$0.isEmpty }
+        for song in songs {
+            guard let id = song["id"] as? Int, let name = song["name"] as? String, let ms = song["duration"] as? Double,
+                  normalizeForMatch(name).contains(core) else { continue }
+            let diff = track.duration.map { abs(ms / 1000 - $0) } ?? 0
+            let names = (song["artists"] as? [[String: Any]] ?? []).compactMap { ($0["name"] as? String).map(normalizeForMatch) }
+            let sameArtist = names.contains { n in !n.isEmpty && keys.contains { n.contains($0) || $0.contains(n) } }
+            // 가수 표기가 다르면 (홍다빈 ↔ DABIN) 제목이 같고 길이가 1초 안일 때만
+            guard diff <= 5, sameArtist || (track.duration != nil && diff <= 1 && normalizeForMatch(name) == core) else { continue }
+            guard let l = await netEase("https://music.163.com/api/song/lyric?id=\(id)&lv=1&kv=1&tv=-1"),
+                  let lrc = (l["lrc"] as? [String: Any])?["lyric"] as? String else { continue }
+            // "作词 : 누구" 같은 제작진 줄은 뺀다
+            let body = lrc.components(separatedBy: .newlines)
+                .filter { $0.range(of: #"\]\s*[\p{Han} ]{1,12}[:：]"#, options: .regularExpression) == nil && !$0.contains("纯音乐") }
+                .joined(separator: "\n")
+            let lines = parse(body)
+            if lines.count > 5 { return lines }
+        }
+        return []
+    }
+
+    private static func start(_ lines: [LyricLine]) -> Double { lines.first { !$0.text.isEmpty }?.time ?? 0 }
+
+    private static func search(_ q: [URLQueryItem]) async -> [Item] {
+        var comps = URLComponents(string: "https://lrclib.net/api/search")!
+        comps.queryItems = q
+        guard let url = comps.url else { return [] }
+        var req = URLRequest(url: url)
+        req.setValue("MusicGlass/1.0 (personal macOS player)", forHTTPHeaderField: "User-Agent")
+        req.timeoutInterval = 7
+        guard let (data, _) = try? await URLSession.shared.data(for: req) else { return [] }
+        return (try? JSONDecoder().decode([Item].self, from: data)) ?? []
+    }
+
+    /// 가사와 곡의 길이 차이(초). 클수록 싱크가 어긋날 가능성이 크다.
+    private static func gap(_ i: Item, _ t: Track) -> Double {
+        guard let d = i.duration, let td = t.duration else { return 10 }
+        return abs(d - td)
+    }
+
     private static func score(_ i: Item, _ t: Track) -> Double {
         var s = 0.0
-        if i.syncedLyrics?.isEmpty == false { s += 2 }
-        if let d = i.duration, let td = t.duration { s -= min(abs(d - td), 30) / 5 }
-        return s
+        if i.syncedLyrics?.isEmpty == false { s += 20 }
+        return s - min(gap(i, t), 30)   // 길이가 가장 가까운 판을 고른다 (다른 판이면 싱크가 밀린다)
+    }
+
+    private static func artistMatches(_ i: Item, _ t: Track) -> Bool {
+        let first = t.artist.components(separatedBy: ",").first ?? ""
+        let key = normalizeForMatch(first), a = normalizeForMatch(i.artistName ?? "")
+        if key.isEmpty { return true }
+        if a.isEmpty { return false }
+        // "Miiro (미로)" ↔ "Miiro" 같은 표기 차이는 허용
+        let alt = first.lowercased().components(separatedBy: CharacterSet(charactersIn: "()[]")).map(normalizeForMatch).filter { !$0.isEmpty }
+        return a.contains(key) || key.contains(a) || alt.contains { a.contains($0) || $0.contains(a) }
+    }
+
+    /// 곡 정보에 없는 낯선 문자(힌디·타밀·태국·아랍·키릴 등)로 된 가사인지
+    private static func foreignScript(_ i: Item, _ t: Track) -> Bool {
+        let ranges: [ClosedRange<UInt32>] = [0x0400...0x04FF, 0x0590...0x08FF, 0x0900...0x0DFF, 0x0E00...0x0EFF]
+        func has(_ x: String, _ r: ClosedRange<UInt32>) -> Bool { x.unicodeScalars.contains { r.contains($0.value) } }
+        let lyrics = i.syncedLyrics ?? i.plainLyrics ?? ""
+        return ranges.contains { has(lyrics, $0) && !has(t.title + t.artist, $0) }
     }
 
     /// 엉뚱한 곡 가사가 붙지 않도록 제목·아티스트·길이를 모두 본다.
     private static func closeEnough(_ i: Item, _ t: Track) -> Bool {
         let want = normalizeForMatch(cleanTitle(t.title))
         let got = normalizeForMatch(i.trackName ?? "")
-        guard !want.isEmpty, !got.isEmpty, want.contains(got) || got.contains(want) else { return false }
-        let artistKey = normalizeForMatch(t.artist.components(separatedBy: ",").first ?? "")
-        if !artistKey.isEmpty {
+        // "Through the Night (밤편지)" 처럼 괄호 안에 한글 제목이 있는 경우도 같은 곡으로 본다
+        let exact = !names(cleanTitle(t.title)).isDisjoint(with: names(i.trackName ?? ""))
+        guard !want.isEmpty, !got.isEmpty, exact || want.contains(got) || got.contains(want) else { return false }
+        if !artistMatches(i, t) {
             let a = normalizeForMatch(i.artistName ?? "")
-            // "Miiro (미로)" ↔ "Miiro" 같은 표기 차이는 허용
-            let rawArtist = (t.artist.components(separatedBy: ",").first ?? "").lowercased()
-            let alt = rawArtist.components(separatedBy: CharacterSet(charactersIn: "()[]")).map(normalizeForMatch).filter { !$0.isEmpty }
-            let ok = a.contains(artistKey) || artistKey.contains(a) || alt.contains { a.contains($0) || $0.contains(a) }
-            if !ok || a.isEmpty { return false }
+            // 표기가 아예 다른 언어여도, 제목이 똑같고 길이가 2초 안이면 같은 곡으로 본다
+            let distinct = want.count >= (want.allSatisfy(\.isASCII) ? 4 : 3)   // 너무 짧은 제목은 우연히 겹친다
+            if a.isEmpty || !(exact && distinct && gap(i, t) <= 2) || foreignScript(i, t) { return false }
         }
         if let d = i.duration, let td = t.duration, abs(d - td) > 15 { return false }
         return true
+    }
+
+    /// 제목의 바깥 부분과 괄호 안 부분들
+    private static func names(_ title: String) -> Set<String> {
+        let inner = title.components(separatedBy: CharacterSet(charactersIn: "()[]")).dropFirst().map(normalizeForMatch)
+        return Set(([normalizeForMatch(title)] + inner).filter { !$0.isEmpty && !$0.hasPrefix("feat") && !$0.hasPrefix("prod") })
     }
 
     /// "(Official Video)", "[MV]" 같은 꼬리표를 떼어낸다.

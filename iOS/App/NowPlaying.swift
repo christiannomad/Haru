@@ -61,7 +61,7 @@ struct NowPlayingView: View {
                     Spacer(minLength: 0)
                     Artwork(url: url, radius: 12)
                         .matchedGeometryEffect(id: "art", in: art)
-                        .frame(width: geo.size.width - 56, height: geo.size.width - 56)
+                        .frame(width: min(geo.size.width - 56, geo.size.height * 0.52), height: min(geo.size.width - 56, geo.size.height * 0.52))
                         .scaleEffect(player.isPlaying || player.isLoading ? 1 : 0.8)
                         .shadow(color: .black.opacity(0.4), radius: player.isPlaying ? 30 : 12, y: player.isPlaying ? 18 : 6)
                         .animation(.spring(response: 0.5, dampingFraction: 0.7), value: player.isPlaying)
@@ -256,19 +256,71 @@ struct LyricsPane: View {
     @Environment(Player.self) private var player
     @AppStorage("lyricsShowTranslation") private var showTranslation = true
     @State private var userScrolling = false
+    /// 가사 싱크 조절(초). 양수면 가사가 더 빨리 넘어간다. 곡마다 기억한다.
+    @State private var offset = 0.0
+    @State private var adjusting = false
+    /// 지금 부르는 줄. 줄이 바뀔 때만 전체를 다시 그린다 (매 프레임 다시 그리면 끊긴다)
+    @State private var cur = -1
+
+    private func currentLine() -> Int {
+        guard let lines = player.lyrics?.synced else { return -1 }
+        let now = player.preciseTime + 0.1 + offset
+        return lines.lastIndex { $0.time <= now } ?? -1
+    }
+
+    private func loadOffset() {
+        offset = (UserDefaults.standard.dictionary(forKey: "lyricsOffsets")?[player.current?.id ?? ""] as? Double) ?? 0
+    }
+    private func setOffset(_ v: Double) {
+        offset = min(10, max(-10, v))
+        guard let id = player.current?.id else { return }
+        var all = UserDefaults.standard.dictionary(forKey: "lyricsOffsets") ?? [:]
+        all[id] = offset == 0 ? nil : offset
+        UserDefaults.standard.set(all, forKey: "lyricsOffsets")
+    }
+
+    @ViewBuilder private var syncControls: some View {
+        if adjusting {
+            HStack(spacing: 4) {
+                Button { setOffset(offset - 0.5) } label: { Text(L("늦게", "Later")).frame(minWidth: 48, minHeight: 36) }
+                Button { setOffset(0) } label: {
+                    Text(offset == 0 ? L("0초", "0s") : String(format: L("%+.1f초", "%+.1fs"), offset))
+                        .monospacedDigit().frame(minWidth: 56, minHeight: 36)
+                }
+                Button { setOffset(offset + 0.5) } label: { Text(L("빨리", "Sooner")).frame(minWidth: 48, minHeight: 36) }
+            }
+            .font(.system(size: 14, weight: .semibold))
+            .buttonStyle(.plain)
+            .padding(.horizontal, 8)
+            .glassEffect(.regular.interactive(), in: Capsule())
+        }
+        Button { withAnimation(.snappy) { adjusting.toggle() } } label: {
+            Image(systemName: "timer").font(.system(size: 15, weight: .semibold)).frame(width: 36, height: 36)
+                .opacity(adjusting || offset != 0 ? 1 : 0.5)
+        }
+        .buttonStyle(.plain)
+        .glassEffect(.regular.interactive(), in: Circle())
+        .accessibilityLabel(L("가사 싱크 조절", "Adjust lyrics timing"))
+    }
 
     var body: some View {
         if let r = player.lyrics, !r.synced.isEmpty {
             ScrollViewReader { proxy in
                 ScrollView(showsIndicators: false) {
-                    TimelineView(.animation(minimumInterval: 1.0 / 30)) { _ in
-                        let now = player.preciseTime + 0.1
-                        let cur = r.synced.lastIndex { $0.time <= now } ?? -1
                         VStack(alignment: .leading, spacing: 26) {
                             ForEach(Array(r.synced.enumerated()), id: \.offset) { i, line in
                                 let next = i + 1 < r.synced.count ? r.synced[i + 1].time : (line.end ?? line.time + 5)
                                 VStack(alignment: line.opposite ? .trailing : .leading, spacing: 6) {
-                                    lineText(line, now: now, next: next, active: i == cur)
+                                    Group {
+                                        if i == cur {
+                                            // 부르는 줄만 화면 주사율대로 다시 그린다
+                                            TimelineView(.animation(paused: !player.isPlaying)) { _ in
+                                                lineText(line, now: player.preciseTime + 0.1 + offset, next: next, active: true)
+                                            }
+                                        } else {
+                                            lineText(line, now: i < cur ? next : 0, next: next, active: false)
+                                        }
+                                    }
                                         .font(.system(size: 30, weight: .bold))
                                         .multilineTextAlignment(line.opposite ? .trailing : .leading)
                                     if showTranslation, let tr = player.translation[line.id], !tr.isEmpty {
@@ -282,7 +334,7 @@ struct LyricsPane: View {
                                 .animation(.spring(duration: 0.5), value: cur)
                                 .id(i)
                                 .contentShape(Rectangle())
-                                .onTapGesture { player.seek(line.time) }
+                                .onTapGesture { player.seek(max(0, line.time - offset)) }
                             }
                             if let s = r.source { Text(s).font(.system(size: 12)).foregroundStyle(.white.opacity(0.4)).padding(.top, 20) }
                         }
@@ -291,7 +343,16 @@ struct LyricsPane: View {
                             guard !userScrolling else { return }
                             withAnimation(.spring(duration: 0.7)) { proxy.scrollTo(max(c, 0), anchor: UnitPoint(x: 0.5, y: 0.22)) }
                         }
-                        .onAppear { proxy.scrollTo(max(cur, 0), anchor: UnitPoint(x: 0.5, y: 0.22)) }
+                        .onAppear {
+                            cur = currentLine()
+                            proxy.scrollTo(max(cur, 0), anchor: UnitPoint(x: 0.5, y: 0.22))
+                        }
+                }
+                .task(id: player.current?.id) {
+                    while !Task.isCancelled {
+                        let c = currentLine()
+                        if c != cur { cur = c }
+                        try? await Task.sleep(for: .milliseconds(40))
                     }
                 }
                 .onScrollPhaseChange { _, p in
@@ -302,6 +363,8 @@ struct LyricsPane: View {
                                              .init(color: .black, location: 0.85), .init(color: .clear, location: 1)],
                                      startPoint: .top, endPoint: .bottom))
                 .overlay(alignment: .bottomTrailing) {
+                    HStack(spacing: 8) {
+                    syncControls
                     if !player.translation.isEmpty {
                         Button { showTranslation.toggle() } label: {
                             Image(systemName: "translate").font(.system(size: 15, weight: .semibold)).frame(width: 36, height: 36)
@@ -309,9 +372,12 @@ struct LyricsPane: View {
                         }
                         .buttonStyle(.plain)
                         .glassEffect(.regular.interactive(), in: Circle())
-                        .padding(.trailing, 20)
                     }
+                    }
+                    .padding(.trailing, 20)
                 }
+                .onAppear { loadOffset() }
+                .onChange(of: player.current?.id) { _, _ in loadOffset() }
             }
         } else if let p = player.lyrics?.plain {
             ScrollView { Text(p).font(.system(size: 24, weight: .bold)).frame(maxWidth: .infinity, alignment: .leading).padding(28) }

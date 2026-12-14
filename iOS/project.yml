@@ -16,6 +16,7 @@ targets:
     sources:
       - App
       - path: ../Sources/MusicGlass/Models.swift
+      - path: ../Sources/MusicGlass/AlbumArt.swift
       - path: ../Sources/MusicGlass/InnerTube.swift
       - path: ../Sources/MusicGlass/Lyrics.swift
       - path: ../Sources/MusicGlass/Translate.swift
@@ -25,14 +26,15 @@ targets:
     info:
       path: App/Info.plist
       properties:
-        CFBundleDisplayName: MusicGlass
+        CFBundleDisplayName: Haru
         UIBackgroundModes: [audio]
         UILaunchScreen: {}
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         ITSAppUsesNonExemptEncryption: false
         UIApplicationSupportsIndirectInputEvents: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.Jaewon.musicglass
-        TARGETED_DEVICE_FAMILY: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

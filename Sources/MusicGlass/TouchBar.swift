@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import CoreAudio
 import SwiftUI
 
@@ -163,7 +164,8 @@ final class TouchBarController: NSObject, NSTouchBarDelegate {
             miniArt.imageScaling = .scaleProportionallyDown
             miniArt.target = self
             miniArt.action = #selector(miniTapped)
-            miniArt.widthAnchor.constraint(equalToConstant: 30).isActive = true
+            miniArtWidth = miniArt.widthAnchor.constraint(equalToConstant: artWidth)
+            miniArtWidth?.isActive = true
             miniTitle.font = .systemFont(ofSize: 12, weight: .semibold)
             miniTitle.textColor = .white
             miniTitle.lineBreakMode = .byTruncatingTail
@@ -171,7 +173,8 @@ final class TouchBarController: NSObject, NSTouchBarDelegate {
             miniTitle.cell?.truncatesLastVisibleLine = true
             miniTitle.usesSingleLineMode = false
             // 제목이 길어도 가사 자리를 밀어내지 않게 폭을 고정
-            miniTitle.widthAnchor.constraint(equalToConstant: 100).isActive = true
+            miniTitleWidth = miniTitle.widthAnchor.constraint(equalToConstant: miniTitleSize)
+            miniTitleWidth?.isActive = true
             miniTitle.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             miniTitle.setContentHuggingPriority(.defaultLow, for: .horizontal)
             let click = NSClickGestureRecognizer(target: self, action: #selector(miniTapped))
@@ -347,17 +350,19 @@ final class TouchBarController: NSObject, NSTouchBarDelegate {
             artButton.title = "재생 중인 곡 없음"
             return
         }
-        if trackID != t.id {
+        // 유튜브 영상은 직사각형(16:9) 썸네일, 노래는 정사각 앨범아트
+        let video = player.videoSession && player.mode == .video
+        if trackID != t.id || videoArt != video {
             trackID = t.id
+            videoArt = video
+            miniArtWidth?.constant = artWidth
             artButton.title = t.artist.isEmpty ? t.title : "\(t.title) · \(t.artist)"
             artButton.image = sym("music.note")
             artOnlyButton.image = sym("music.note")
             miniArt.image = sym("music.note")
             // X 로 닫아 둔 경우에도 다음 곡이 나오면 다시 띄운다
             if miniShown { present(miniBar, placement: 0) }
-            miniTitle.stringValue = t.artist.isEmpty ? t.title : "\(t.title)\n\(t.artist)"
-            miniTitle.maximumNumberOfLines = 2
-            miniTitle.font = .systemFont(ofSize: t.artist.isEmpty ? 12 : 10.5, weight: .semibold)
+            styleMini(t)
             Task { await loadArt(for: t) }
         }
         playButton.image = sym(player.isPlaying ? "pause.fill" : "play.fill")
@@ -409,9 +414,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate {
         if want, !miniShown {
             miniShown = true
             if let t = player.current {
-                miniTitle.stringValue = t.artist.isEmpty ? t.title : "\(t.title)\n\(t.artist)"
-                miniTitle.maximumNumberOfLines = 2
-                miniTitle.font = .systemFont(ofSize: t.artist.isEmpty ? 12 : 10.5, weight: .semibold)
+                styleMini(t)
                 miniArt.image = artOnlyButton.image ?? sym("music.note")
             }
             present(miniBar, placement: 0)
@@ -438,10 +441,48 @@ final class TouchBarController: NSObject, NSTouchBarDelegate {
     private func miniLyricTapped() { if let t = lyricTime { player.seek(to: t) } }
 
     private static let miniLyricWidth: CGFloat = 280
+    private var miniTitleWidth: NSLayoutConstraint?
+    private var miniTitleSize: CGFloat { videoArt ? 540 : 100 }
+
+    /// 영상은 가사 칸 없이 "제목  채널" 한 줄. 노래는 작은 제목 옆에 가사.
+    private func styleMini(_ t: Track) {
+        let ids = videoArt ? [ID.miniNow] : [ID.miniNow, ID.miniLyric]
+        if miniBar.defaultItemIdentifiers != ids { miniBar.defaultItemIdentifiers = ids }
+        miniTitleWidth?.constant = miniTitleSize
+        let p = NSMutableParagraphStyle()
+        p.lineBreakMode = .byTruncatingTail
+        let titleSize: CGFloat = videoArt ? 14 : t.artist.isEmpty ? 12 : 10.5
+        let text = NSMutableAttributedString(string: t.title, attributes: [
+            .font: NSFont.systemFont(ofSize: titleSize, weight: .semibold), .foregroundColor: NSColor.white, .paragraphStyle: p])
+        if !t.artist.isEmpty {
+            text.append(NSAttributedString(string: (videoArt ? "   " : "\n") + t.artist, attributes: [
+                .font: NSFont.systemFont(ofSize: videoArt ? 12 : 10.5, weight: videoArt ? .regular : .semibold),
+                .foregroundColor: videoArt ? NSColor(white: 0.65, alpha: 1) : .white, .paragraphStyle: p]))
+        }
+        miniTitle.usesSingleLineMode = videoArt
+        miniTitle.maximumNumberOfLines = videoArt ? 1 : 2
+        miniTitle.attributedStringValue = text
+    }
 
     private func eqTick() {
         eqLevelsTick()
-        let w = player.mode == .audio ? AudioMeter.shared.wave : nil
+        var w = player.mode == .audio ? AudioMeter.shared.wave : nil
+        // 영상(HLS)은 이 앱의 출력 소리를 따로 받아서 잰다. 아직 못 받으면(허용 전·거부) 움직이는 물결만.
+        let videoPlaying = player.mode == .video && player.current != nil && player.isPlaying
+        // HLS 로 트는 노래도 곡에는 탭이 안 붙어서 같은 방법으로 잰다
+        let hlsSong = player.mode == .audio && player.current != nil && player.isPlaying
+            && (player.avPlayer.currentItem?.asset as? AVURLAsset)?.url.path.contains(".m3u8") == true
+        let needsTap = videoPlaying || hlsSong
+        if needsTap { VideoAudioTap.shared.playerVolume = player.volume; VideoAudioTap.shared.start() } else { VideoAudioTap.shared.stop() }
+        if needsTap, VideoAudioTap.shared.working {
+            w = AudioMeter.shared.wave
+        } else if needsTap {
+            let t = Date().timeIntervalSinceReferenceDate
+            w = (0..<64).map { k in
+                let x = Double(k) / 63
+                return Float(0.45 * sin(x * 14 - t * 6) * (0.6 + 0.4 * sin(t * 2.3)) + 0.25 * sin(x * 31 + t * 9))
+            }
+        }
         eq.wave = w; eqSmall.wave = w; eqMini.wave = w
         eqSmall.levels = eq.levels
         if miniShown { eqMini.levels = eq.levels }
@@ -449,7 +490,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate {
 
     private func eqLevelsTick() {
         guard let player, player.current != nil else { eq.levels = [0, 0, 0, 0, 0]; return }
-        if let lv = AudioMeter.shared.levels, player.mode == .audio {
+        if let lv = AudioMeter.shared.levels, player.mode == .audio, player.isPlaying {
             eq.levels = lv.map(Double.init)
         } else if player.isPlaying {
             let t = Date().timeIntervalSinceReferenceDate
@@ -459,12 +500,21 @@ final class TouchBarController: NSObject, NSTouchBarDelegate {
         }
     }
 
+    /// 지금 터치바에 영상 썸네일(직사각형)을 띄우는 중인지
+    private var videoArt = false
+    private var miniArtWidth: NSLayoutConstraint?
+    private var artWidth: CGFloat { videoArt ? 50 : 30 }
+
     private func loadArt(for t: Track) async {
-        let img: NSImage?
-        if let c = ArtworkLoader.shared.cached(for: t, large: false) { img = c }
+        let video = videoArt
+        var img: NSImage?
+        // 앨범아트 대신 영상 썸네일 원본 (16:9)
+        if video, let (data, _) = try? await URLSession.shared.data(from: t.thumbnailURL) { img = NSImage(data: data) }
+        if img != nil {}
+        else if let c = ArtworkLoader.shared.cached(for: t, large: false) { img = c }
         else { img = await ArtworkLoader.shared.image(for: t, large: false) }
-        guard trackID == t.id, let img else { return }
-        artButton.image = rounded(img, size: 26)
+        guard trackID == t.id, videoArt == video, let img else { return }
+        artButton.image = rounded(img, width: video ? 48 : 26, height: video ? 27 : 26)
         artOnlyButton.image = artButton.image
         miniArt.image = artButton.image
         let palette = artworkPalette(img).map { NSColor($0) }
@@ -614,8 +664,8 @@ final class TouchBarController: NSObject, NSTouchBarDelegate {
         return item
     }
 
-    private func rounded(_ img: NSImage, size: CGFloat) -> NSImage {
-        NSImage(size: NSSize(width: size, height: size), flipped: false) { r in
+    private func rounded(_ img: NSImage, width: CGFloat, height: CGFloat) -> NSImage {
+        NSImage(size: NSSize(width: width, height: height), flipped: false) { r in
             NSBezierPath(roundedRect: r, xRadius: 5, yRadius: 5).addClip()
             img.draw(in: r)
             return true
@@ -709,7 +759,7 @@ final class TouchBarEqualizer: NSView {
         // 실제 파형을 부드럽게 따라가고, 소리가 없으면 일자로 가라앉는다
         for k in 0..<64 {
             let target = Double(wave?[k] ?? 0)
-            wshown[k] += (target - wshown[k]) * 0.5
+            wshown[k] += (target - wshown[k]) * 0.65
         }
         let mid = bounds.height / 2
         let half = bounds.height * 0.46

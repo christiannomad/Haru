@@ -45,6 +45,9 @@ final class AudioMeter: @unchecked Sendable {
 }
 
 nonisolated(unsafe) private var bandLP = [Float](repeating: 0, count: 4)
+nonisolated(unsafe) private var bandPeak = [Float](repeating: -30, count: 5)   // 대역마다 최근 최대 크기(dB)
+nonisolated(unsafe) private var waveLP: Float = 0
+nonisolated(unsafe) private var wavePeak: Float = 0.05
 
 private let tapInit: MTAudioProcessingTapInitCallback = { _, clientInfo, storageOut in
     storageOut.pointee = clientInfo
@@ -57,7 +60,12 @@ private let tapProcess: MTAudioProcessingTapProcessCallback = { tap, frames, _, 
     guard let first = abl.first, let data = first.mData else { return }
     let n = Int(first.mDataByteSize) / MemoryLayout<Float>.size
     guard n >= 10 else { return }
-    let samples = data.assumingMemoryBound(to: Float.self)
+    meter.analyze(data.assumingMemoryBound(to: Float.self), count: n)
+}
+
+extension AudioMeter {
+    /// 샘플 한 묶음으로 막대 크기와 파형을 계산해 둔다 (음원 탭·영상 탭이 같이 쓴다)
+    nonisolated func analyze(_ samples: UnsafeMutablePointer<Float>, count n: Int) {
     // 소리를 저음→고음 5개 대역으로 나눠 대역마다 크기를 잰다 (노래의 킥·보컬·하이햇에 따라 막대가 따로 움직임)
     var out = [Float](repeating: 0, count: 5)
     let sr: Float = 44100
@@ -76,22 +84,33 @@ private let tapProcess: MTAudioProcessingTapProcessCallback = { tap, frames, _, 
         let hi = x - prev
         energy[4] += hi * hi
     }
-    let gain: [Float] = [0, 4, 9, 13, 17]   // 고음 대역은 원래 작아서 보정(dB)
+    // 베이스만 크게 보이지 않게, 대역마다 자기 최근 최대치를 기준으로 24dB 폭을 0...1 로
     for b in 0..<5 {
-        let rms = sqrtf(energy[b] / Float(n))
-        let db = 20 * log10f(max(rms, 1e-6)) + gain[b]
-        out[b] = min(1, max(0, (db + 50) / 40))
+        let db = 20 * log10f(max(sqrtf(energy[b] / Float(n)), 1e-6))
+        bandPeak[b] = max(db, bandPeak[b] - 0.15, -42)
+        out[b] = min(1, max(0, (db - bandPeak[b] + 24) / 24))
     }
-    meter.update(out)
-    // 실제 파형: 버퍼를 64칸으로 나눠 칸마다 평균(부드럽게)
+    update(out)
+    // 실제 파형 64점: 저음을 덜어내 보컬·하이햇도 보이게 하고, 칸마다 가장 크게 튄 값을 쓴다
+    // (평균을 내면 높은 소리는 서로 지워져서 베이스만 남는다)
+    let low = 1 - expf(-2 * .pi * 250 / sr)
     var pts = [Float](repeating: 0, count: 64)
     let chunk = max(1, n / 64)
+    var loudest: Float = 0
     for k in 0..<64 {
-        var sum: Float = 0
         let lo = k * chunk, hi = min(n, lo + chunk)
         if lo >= hi { break }
-        for i in lo..<hi { sum += samples[i] }
-        pts[k] = tanhf(sum / Float(hi - lo) * 3.5)
+        var peak: Float = 0
+        for i in lo..<hi {
+            waveLP += low * (samples[i] - waveLP)
+            let y = samples[i] - 0.75 * waveLP
+            if abs(y) > abs(peak) { peak = y }
+        }
+        pts[k] = peak
+        loudest = max(loudest, abs(peak))
     }
-    meter.updateWave(pts)
+    wavePeak = max(loudest, wavePeak * 0.97, 0.03)
+    for k in 0..<64 { pts[k] = copysignf(powf(min(1, abs(pts[k]) / wavePeak), 1.3), pts[k]) }
+    updateWave(pts)
+    }
 }

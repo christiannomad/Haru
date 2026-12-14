@@ -68,8 +68,8 @@ final class Player {
         let q = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
         let itag = q.first { $0.name == "itag" }?.value ?? url.path.components(separatedBy: "/itag/").dropFirst().first?.components(separatedBy: "/").first
         switch itag {
-        case "139": return "AAC 48 kbps"
-        case "140": return "AAC 128 kbps"
+        case "139", "233": return "AAC 48 kbps"
+        case "140", "234": return "AAC 128 kbps"
         case "141": return "AAC 256 kbps"
         case "249": return "Opus 50 kbps"
         case "250": return "Opus 70 kbps"
@@ -91,7 +91,7 @@ final class Player {
     var videoLoading = false
     var videoError: String?
     /// nil = 자동
-    var quality: Int? { didSet { applyQuality() } }
+    var quality: Int? { didSet { if quality != oldValue { applyQuality() } } }
     var subtitle: SubtitleOption? { didSet { loadSubtitle() } }
     var cues: [Cue] = []
     var currentCaption: String? {
@@ -123,7 +123,7 @@ final class Player {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 // 복원만 해 두고 아직 안 튼 상태면 화면의 위치를 0으로 덮어쓰지 않는다
-                if self.avPlayer.currentItem == nil, self.resumeIndex != nil { return }
+                if self.resumeIndex != nil, self.avPlayer.currentItem == nil || self.preparedAt != nil { return }
                 self.currentTime = t.seconds.isFinite ? t.seconds : 0
                 self.checkTrueEnd()
                 if Date().timeIntervalSince(self.lastSessionSave) > 5 { self.saveSession() }
@@ -137,6 +137,15 @@ final class Player {
         setupRemoteCommands()
         CaptionLyrics.playerBusy = { [weak self] in self?.isLoading ?? false }
         InnerTube.prewarm()
+        avPlayer.appliesMediaSelectionCriteriaAutomatically = false   // 영상 음성은 원본으로 (AI 더빙 X)
+        // VPN·와이파이가 바뀌면 받아 둔 재생 주소는 못 쓴다
+        NotificationCenter.default.addObserver(forName: InnerTube.networkChanged, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.streamCache.removeAll()
+                self?.videoCache.removeAll()
+                YTDLP.innerDirectBad = false
+            }
+        }
         restoreSession()
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.saveVideoResume(); self?.saveSession() }
@@ -248,6 +257,32 @@ final class Player {
 
     func jump(to i: Int) { load(index: i) }
 
+    /// 대기열 끌어서 순서 바꾸기 (지금 곡은 계속 재생)
+    func moveInQueue(from: IndexSet, to: Int) {
+        var order = Array(queue.indices)
+        order.move(fromOffsets: from, toOffset: to)
+        let playing = index
+        queue = order.map { queue[$0] }
+        index = playing.flatMap { order.firstIndex(of: $0) }
+    }
+
+    /// 마지막 곡을 틀면 비슷한 곡을 미리 이어 붙인다 (노래만, 반복이 꺼져 있을 때)
+    private func extendQueueIfNeeded() {
+        guard !videoSession, repeatMode == .off, !extending, let i = index, i == queue.count - 1,
+              queue[i].id.count == 11 else { return }
+        let seed = queue[i].id
+        extending = true
+        Task {
+            let similar = await InnerTube.similarTracks(videoID: seed)
+            extending = false
+            // 그 사이에 다른 목록을 틀었으면 붙이지 않는다
+            guard !videoSession, queue.last?.id == seed else { return }
+            let have = Set(queue.map(\.id))
+            queue.append(contentsOf: similar.filter { !have.contains($0.id) })
+        }
+    }
+    @ObservationIgnored private var extending = false
+
     /// 검색 결과 등에서 아티스트 이름이 나중에 채워졌을 때 대기열에도 반영
     func updateArtist(id: String, artist: String) {
         for i in queue.indices where queue[i].id == id && queue[i].artist.isEmpty { queue[i].artist = artist }
@@ -257,9 +292,24 @@ final class Player {
 
     func togglePlay() {
         guard current != nil else { return }
-        // 앱을 다시 켠 직후: 곡 정보만 복원돼 있고 소리는 아직 안 받아 둠 → 이어서 재생
-        if avPlayer.currentItem == nil, !isLoading, let i = index, resumeIndex == i {
-            load(index: i)
+        // 앱을 다시 켠 직후, 소리를 미리 받아 둔 경우: 바로 재생
+        if let at = preparedAt, let i = index, let item = avPlayer.currentItem, let track = current {
+            preparedAt = nil
+            // 주소가 오래됐거나 실패했으면 새로 받는다
+            if item.status == .failed || Date().timeIntervalSince(at) > 3600 {
+                streamCache[track.id] = nil
+                load(index: i)
+                return
+            }
+            resumeIndex = nil
+            avPlayer.play(); isPlaying = true
+            guardAudio(item, track: track, token: loadToken, startAt: resumeTime, attempt: 0)
+            updateNowPlaying()
+            return
+        }
+        if avPlayer.currentItem == nil, let i = index, resumeIndex == i {
+            // 불러오는 중에 또 눌러도 취소되거나 처음부터 다시 받지 않는다
+            if !isLoading { load(index: i) }
             return
         }
         if isPlaying { avPlayer.pause(); isPlaying = false; saveVideoResume() }
@@ -282,7 +332,11 @@ final class Player {
     }
 
     func seek(to t: Double) {
-        if avPlayer.currentItem == nil, resumeIndex == index { resumeTime = max(0, t); currentTime = max(0, t); saveSession(); return }
+        if avPlayer.currentItem == nil || preparedAt != nil, resumeIndex == index {
+            resumeTime = max(0, t); currentTime = max(0, t); saveSession()
+            if preparedAt != nil { avPlayer.seek(to: CMTime(seconds: resumeTime, preferredTimescale: 600)) }
+            return
+        }
         endHandledFor = nil
         lastProgress = (max(0, t), Date())
         avPlayer.seek(to: CMTime(seconds: max(0, t), preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
@@ -353,6 +407,7 @@ final class Player {
         index = i
         errorMessage = nil
         videoError = nil
+        preparedAt = nil
         avPlayer.pause()
         avPlayer.replaceCurrentItem(with: nil)
         currentTime = 0
@@ -426,6 +481,7 @@ final class Player {
                 if !t.artist.isEmpty, self.current?.id == t.id, let i = self.index {
                     self.queue[i].artist = t.artist
                     if !self.videoSession { self.library.addRecent(self.queue[i]) }
+                    self.extendQueueIfNeeded()
                     self.loadArtwork(for: self.queue[i])
                     self.updateNowPlaying()
                 }
@@ -451,12 +507,29 @@ final class Player {
     private static let sessionFile = AppPaths.support.appendingPathComponent("session.json")
     @ObservationIgnored private var resumeIndex: Int?
     @ObservationIgnored private var resumeTime: Double = 0
+    /// 지난번 곡을 멈춘 채 미리 올려 둔 시각 (재생을 누르면 nil)
+    @ObservationIgnored private var preparedAt: Date?
+
+    /// 앱을 켜자마자 지난번 곡의 소리를 멈춘 상태로 올려 둔다 → 첫 번째 누름에 바로 재생
+    private func prepare(_ i: Int, _ track: Track) {
+        Task {
+            let url: URL
+            if let file = AppPaths.audioFile(for: track.id) { url = file }
+            else if let u = try? await self.streamURL(for: track) { url = u }
+            else { return }
+            guard self.resumeIndex == i, self.index == i, self.current?.id == track.id,
+                  self.avPlayer.currentItem == nil, !self.isLoading else { return }
+            self.streamInfo = Self.describeStream(url)
+            self.preparedAt = Date()
+            self.setItem(AVPlayerItem(url: url), at: self.resumeTime, play: false)
+        }
+    }
     @ObservationIgnored private var lastSessionSave = Date.distantPast
 
     func saveSession() {
         guard let i = index, queue.indices.contains(i) else { return }
         lastSessionSave = Date()
-        let t = avPlayer.currentItem == nil ? (resumeIndex == i ? resumeTime : 0) : currentTime
+        let t = avPlayer.currentItem == nil || preparedAt != nil ? (resumeIndex == i ? resumeTime : 0) : currentTime
         let s = Session(queue: queue, index: i, time: t, video: videoSession && mode == .video)
         if let d = try? JSONEncoder().encode(s) { try? d.write(to: Self.sessionFile, options: .atomic) }
     }
@@ -477,35 +550,86 @@ final class Player {
         loadArtwork(for: track)
         loadLyrics(for: track)
         updateNowPlaying()
-        // 재생을 누르면 바로 나오게 소리 주소를 미리 받아 둔다 (계속 켜 두는 yt-dlp 도 이때 같이 뜬다)
-        warm(track)
+        if mode == .audio { prepare(s.index, track) }
     }
 
     private func startAudio(for track: Track, at time: Double) {
         isLoading = true
         let token = UUID()
         loadToken = token
+        let tr = TimingLog.Trace(kind: "audio", id: track.id, note: "title=\(track.title)")
         Task {
             do {
                 // 저장된 곡은 파일로, 아니면 스트리밍 (자동 저장은 하지 않는다. 저장 버튼을 누른 곡만 파일로 받는다)
                 let url: URL
                 if let file = AppPaths.audioFile(for: track.id) {
                     url = file
+                    tr.src = "file"
                 } else {
-                    url = try await self.streamURL(for: track)
+                    url = try await self.streamURL(for: track, trace: tr)
                 }
-                guard token == self.loadToken else { return }
+                tr.lap("resolve")
+                guard token == self.loadToken else { tr.finish("superseded"); return }
                 self.streamInfo = Self.describeStream(url)
-                self.setItem(AVPlayerItem(url: url), at: time)
+                let audioItem = AVPlayerItem(url: url)
+                self.setItem(audioItem, at: time)
+                TimingLog.watch(audioItem, player: self.avPlayer, trace: tr, startAt: time)
+                self.guardAudio(audioItem, track: track, token: token, startAt: time, attempt: 0, fromInner: tr.src == "inner")
                 // 다음 두 곡을 미리 준비 (공식 음원 결정까지)
                 if let i = self.index {
                     for n in (i + 1)...(i + 2) where self.queue.indices.contains(n) { self.warm(self.queue[n]) }
                 }
             } catch {
+                tr.mark("resolve error: \(error.localizedDescription)")
+                tr.finish("error")
                 guard token == self.loadToken else { return }
                 self.isLoading = false
                 self.errorMessage = error.localizedDescription
             }
+        }
+    }
+
+    /// 소리가 안 나오고 멈춰 있으면 (6초 안에 못 틀기 / 재생 중 5초 넘게 버퍼 없음 / 실패)
+    /// 캐시를 버리고 다른 후보·새 주소로 바꿔 이어서 튼다 (최대 2번).
+    private func guardAudio(_ item: AVPlayerItem, track: Track, token: UUID, startAt: Double, attempt: Int, fromInner: Bool = false) {
+        Task { @MainActor in
+            let began = Date()
+            var emptySince: Date?
+            var reason: String?
+            while reason == nil {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard token == self.loadToken, self.avPlayer.currentItem === item else { return }
+                if item.status == .failed { reason = "failed: \(item.error?.localizedDescription ?? "?")" }
+                else if item.status != .readyToPlay {
+                    if Date().timeIntervalSince(began) > (fromInner ? 3.5 : 8) { reason = "not ready in \(fromInner ? "3.5" : "8")s" }
+                } else if self.isPlaying, item.isPlaybackBufferEmpty, !item.isPlaybackLikelyToKeepUp {
+                    emptySince = emptySince ?? Date()
+                    if Date().timeIntervalSince(emptySince!) > 5 { reason = "buffer empty 5s" }
+                } else { emptySince = nil }
+            }
+            guard attempt < 2, let reason else { return }
+            TimingLog.write("[T] audio id=\(track.id) stall (\(reason)) → retry \(attempt + 1)")
+            let bad = (item.asset as? AVURLAsset)?.url
+            self.streamCache[track.id] = nil
+            let pos = self.avPlayer.currentTime().seconds
+            let resumeAt = pos.isFinite && pos > 0.5 ? pos : startAt
+            let url: URL
+            if fromInner { YTDLP.innerDirectBad = true; self.streamCache.removeAll() }   // 직접 주소는 안 열린다 → 이후 yt-dlp 주소만
+            if !fromInner, bad?.isFileURL != true, let alt = InnerTube.alternateAudio(videoID: track.id, excluding: bad) {
+                url = alt
+            } else if let fresh = try? await YTDLP.streamURL(for: track) {
+                url = fresh
+            } else { return }
+            guard token == self.loadToken, self.avPlayer.currentItem === item else { return }
+            if item.status == .readyToPlay, item.isPlaybackLikelyToKeepUp {
+                TimingLog.write("[T] audio id=\(track.id) 원래 주소가 살아나서 그대로 둠")
+                self.guardAudio(item, track: track, token: token, startAt: resumeAt, attempt: attempt + 1)
+                return
+            }
+            self.streamCache[track.id] = (url, Date())
+            let next = AVPlayerItem(url: url)
+            self.setItem(next, at: resumeAt)
+            self.guardAudio(next, track: track, token: token, startAt: resumeAt, attempt: attempt + 1, fromInner: false)
         }
     }
 
@@ -514,9 +638,19 @@ final class Player {
         guard let i = index, queue.indices.contains(i) else { return }
         let t = queue[i]
         videoCache[t.id] = nil
+        Self.mvMap[t.id] = nil; Self.saveMVMap()   // 잘못 고른 뮤비면 ⌘R 로 다시 고르게
         resumeIndex = i
         resumeTime = max(0, avPlayer.currentItem == nil ? resumeTime : currentTime)
         load(index: i)
+    }
+
+    /// 곡 id → 고른 뮤비 id (디스크에 기억)
+    private static var mvMap: [String: String] = {
+        guard let d = try? Data(contentsOf: AppPaths.support.appendingPathComponent("mv_map.json")) else { return [:] }
+        return (try? JSONDecoder().decode([String: String].self, from: d)) ?? [:]
+    }()
+    private static func saveMVMap() {
+        if let d = try? JSONEncoder().encode(mvMap) { try? d.write(to: AppPaths.support.appendingPathComponent("mv_map.json"), options: .atomic) }
     }
 
     private func startVideo(for track: Track, at time: Double) {
@@ -525,46 +659,102 @@ final class Player {
         videoError = nil
         let token = UUID()
         loadToken = token
+        let tr = TimingLog.Trace(kind: "video", id: track.id, note: "title=\(track.title)")
+        TimingLog.currentVideo = tr
         Task {
             do {
                 var t = track
                 if t.artist.isEmpty, let cur = self.current, cur.id == t.id { t.artist = cur.artist }
-                let info: VideoInfo
-                if let cached = self.videoCache[t.id] {
+                var info: VideoInfo
+                var needDetails = false
+                if self.videoSession, let file = VideoDownloads.file(for: t.id) {
+                    // 받아 둔 영상은 파일로 바로 (인터넷 없이)
+                    info = VideoInfo(videoId: t.id, title: t.title, hlsURL: file, heights: [], subtitles: [])
+                    tr.src = "file"
+                } else if let cached = self.videoCache[t.id] {
                     info = cached
                 } else {
-                    let vid = await YTDLP.findMusicVideo(for: t)
-                    info = try await YTDLP.videoInfo(id: vid)
+                    // 뮤비 고르기(검색)는 한 번만: 곡마다 기억해 두면 다음부터 바로
+                    // 유튜브 탭에서 고른 영상은 그 영상 그대로 튼다 (뮤비를 찾지 않는다)
+                    var vid = self.videoSession ? t.id : Self.mvMap[t.id]
+                    if vid == nil {
+                        let t1 = CFAbsoluteTimeGetCurrent()
+                        vid = await YTDLP.findMusicVideo(for: t)
+                        tr.stage("findMusicVideo", ok: vid != nil, since: t1)
+                        Self.mvMap[t.id] = vid
+                        Self.saveMVMap()
+                    } else { tr.mark("mv from memory vid=\(vid ?? "?")") }
+                    guard token == self.loadToken, let vid else { tr.finish("superseded"); return }
+                    let t2 = CFAbsoluteTimeGetCurrent()
+                    if let q = await InnerTube.videoStream(videoID: vid) {
+                        tr.stage("innertube-hls", ok: true, since: t2); tr.src = "innertube"
+                        // 빠른 길: 주소만 받아 바로 재생. 화질 목록·자막은 재생 시작 뒤에 채운다.
+                        info = VideoInfo(videoId: vid, title: q.title, hlsURL: q.hls, heights: [], subtitles: [])
+                        needDetails = true
+                    } else {
+                        tr.stage("innertube-hls", ok: false, since: t2)
+                        let t3 = CFAbsoluteTimeGetCurrent()
+                        info = try await YTDLP.videoInfo(id: vid)
+                        tr.stage("ytdlp-J", ok: true, since: t3); tr.src = "ytdlp"
+                    }
                     self.videoCache[t.id] = info
                 }
+                if tr.src == "-" { tr.src = "cache" }
+                if info.heights.isEmpty && info.subtitles.isEmpty && !info.hlsURL.isFileURL { needDetails = true }   // 미리 받아 둔 것: 화질·자막은 지금부터
+                tr.lap("resolve")
                 guard token == self.loadToken else { return }
                 self.video = info
                 self.videoLoading = false
                 // 화질을 따로 고르지 않았으면(자동) 처음부터 최고화질로
-                let src = self.quality == nil ? await InnerTube.bestHLS(info.hlsURL) : info.hlsURL
-                guard token == self.loadToken else { return }
-                let item = AVPlayerItem(url: src)
+                // (마스터 목록은 한 번만 받아서 재생 주소와 화질 목록을 같이 만든다)
+                // 자동 화질은 원래 주소 그대로(AVPlayer 가 알아서 고른다 — 임시 목록은 오히려 안 열렸다).
+                // 화질을 직접 골랐을 때만 목록을 고쳐 쓴다.
+                var master: (url: URL, heights: [Int]) = (info.hlsURL, info.heights)
+                if self.quality != nil && !info.hlsURL.isFileURL { master = await InnerTube.masterInfo(info.hlsURL, rewrite: true, maxHeight: self.quality) }
+                else if needDetails { Task { @MainActor in
+                    let m = await InnerTube.masterInfo(info.hlsURL, rewrite: false)
+                    guard token == self.loadToken, let cur = self.video, cur.videoId == info.videoId, cur.heights.isEmpty else { return }
+                    let v = VideoInfo(videoId: cur.videoId, title: cur.title, hlsURL: cur.hlsURL, heights: m.heights, subtitles: cur.subtitles)
+                    self.video = v; self.videoCache[t.id] = v
+                } }
+                let src = master.url
+                tr.lap("bestHLS")
+                guard token == self.loadToken else { tr.finish("superseded"); return }
+                _ = InnerTube.vp9OK   // 원래 주소(자동)로 틀 때도 VP9 를 켜 둔다
+                let item = HLSMaster.shared.item(for: src)
                 self.configure(item)
+                Task { await InnerTube.applyTracks(item) }
+                // 느린 인터넷에서도 빨리 시작: 처음만 360p 로, 자리 잡히면 풀어 준다
+                if self.quality == nil { item.preferredMaximumResolution = CGSize(width: 641, height: 361) }
                 // 음원과 뮤비는 길이가 다를 수 있어서, 다른 영상이면 처음부터 튼다.
                 let startAt = info.videoId == t.id ? time : 0
                 self.setItem(item, at: startAt)
-                // 최고화질용으로 고쳐 만든 목록이 안 열리면 원래 주소로 다시 시도
-                if src != info.hlsURL {
+                tr.lap("setItem")
+                TimingLog.watch(item, player: self.avPlayer, trace: tr, startAt: startAt)
+                if needDetails {
+                    let vid = info.videoId, base = info
                     Task { @MainActor in
-                        for _ in 0..<40 {
-                            try? await Task.sleep(for: .milliseconds(250))
-                            guard token == self.loadToken, self.avPlayer.currentItem === item else { return }
-                            if item.status == .readyToPlay { return }
-                            if item.status == .failed { break }
-                            if self.avPlayer.currentItem !== item { return }
-                        }
-                        guard token == self.loadToken, self.avPlayer.currentItem === item, item.status != .readyToPlay else { return }
-                        let plain = AVPlayerItem(url: info.hlsURL)
-                        self.configure(plain)
-                        self.setItem(plain, at: startAt)
+                        // 화질 목록은 바로(목록 파일만 읽으면 됨), 자막은 yt-dlp 가 한가할 때
+                        let hs = master.heights.isEmpty ? base.heights : master.heights
+                        guard token == self.loadToken, let cur = self.video, cur.videoId == vid else { return }
+                        let v1 = VideoInfo(videoId: vid, title: cur.title, hlsURL: cur.hlsURL, heights: hs, subtitles: cur.subtitles)
+                        self.video = v1; self.videoCache[t.id] = v1
+                        try? await Task.sleep(for: .seconds(3))
+                        guard token == self.loadToken, let full = try? await YTDLP.videoInfo(id: vid),
+                              token == self.loadToken, let cur2 = self.video, cur2.videoId == vid else { return }
+                        let v2 = VideoInfo(videoId: vid, title: cur2.title, hlsURL: cur2.hlsURL, heights: cur2.heights.isEmpty ? full.heights : cur2.heights, subtitles: full.subtitles)
+                        self.video = v2; self.videoCache[t.id] = v2
                     }
                 }
+                // 20초 안에 안 열리면: 고쳐 만든 목록이었으면 원래 주소로, 그래도 안 되면 노래로
+                self.guardVideo(item, plainURL: src != info.hlsURL ? info.hlsURL : nil, track: track, at: startAt, token: token)
+                // 다음 곡 뮤비 주소를 미리 (영상 모드에서만, 동시에 2개까지)
+                if let i = self.index {
+                    for n in (i + 1)...(i + 2) where self.queue.indices.contains(n) { self.prefetchVideo(self.queue[n]) }
+                }
             } catch {
+                tr.mark("video error: \(error.localizedDescription)")
+                tr.finish("error")
                 guard token == self.loadToken else { return }
                 self.videoLoading = false
                 self.videoError = error.localizedDescription
@@ -575,21 +765,89 @@ final class Player {
         }
     }
 
-    private func setItem(_ item: AVPlayerItem, at time: Double) {
+    private func guardVideo(_ item: AVPlayerItem, plainURL: URL?, track: Track, at time: Double, token: UUID) {
+        Task { @MainActor in
+            for _ in 0..<80 {   // 최대 20초 (로딩이 진행 중이면 계속 기다린다)
+                try? await Task.sleep(for: .milliseconds(250))
+                guard token == self.loadToken, self.avPlayer.currentItem === item else { return }
+                if item.status == .readyToPlay || !item.loadedTimeRanges.isEmpty { return }
+                if item.status == .failed { break }
+            }
+            guard token == self.loadToken, self.avPlayer.currentItem === item, item.status != .readyToPlay else { return }
+            if let plain = plainURL {
+                TimingLog.write("[T] video id=\(track.id) not ready in 20s → 원래 주소로 다시")
+                let p = AVPlayerItem(url: plain)
+                self.configure(p)
+                Task { await InnerTube.applyTracks(p) }
+                self.setItem(p, at: time)
+                self.guardVideo(p, plainURL: nil, track: track, at: time, token: token)
+                return
+            }
+            TimingLog.write("[T] video id=\(track.id) not ready in 20s → 노래로 전환")
+            self.videoLoading = false
+            self.videoError = "영상을 불러오지 못해 노래로 재생해요."
+            self.mode = .audio
+            self.startAudio(for: track, at: time)
+        }
+    }
+
+    /// 영상 시작 직후에만 짧게 버퍼링하고, 재생이 자리 잡히면 기본값으로 돌린다
+    private func relaxVideoBuffering(_ item: AVPlayerItem) {
+        Task { @MainActor in
+            for _ in 0..<80 {   // 최대 20초
+                try? await Task.sleep(for: .milliseconds(250))
+                guard self.avPlayer.currentItem === item else { return }
+                if item.status == .readyToPlay, self.avPlayer.currentTime().seconds > 2 { break }
+            }
+            guard self.avPlayer.currentItem === item else { return }
+            item.preferredForwardBufferDuration = 0
+            self.configure(item)
+            self.avPlayer.automaticallyWaitsToMinimizeStalling = true
+        }
+    }
+
+    @ObservationIgnored private var videoPrefetching = Set<String>()
+    /// 다음 곡의 뮤비 주소를 미리 받아 둔다 (재생 시작이 빨라지게)
+    private func prefetchVideo(_ t: Track) {
+        guard mode == .video, videoCache[t.id] == nil, !videoPrefetching.contains(t.id), videoPrefetching.count < 2 else { return }
+        videoPrefetching.insert(t.id)
+        Task {
+            defer { self.videoPrefetching.remove(t.id) }
+            var vid = self.videoSession ? t.id : Self.mvMap[t.id]
+            if vid == nil {
+                vid = await YTDLP.findMusicVideo(for: t)
+                Self.mvMap[t.id] = vid; Self.saveMVMap()
+            }
+            guard let vid, self.videoCache[t.id] == nil, let q = await InnerTube.videoStream(videoID: vid) else { return }
+            self.videoCache[t.id] = VideoInfo(videoId: vid, title: q.title, hlsURL: q.hls, heights: [], subtitles: [])
+        }
+    }
+
+    private func setItem(_ item: AVPlayerItem, at time: Double, play: Bool = true) {
         if let obs = endObserver { NotificationCenter.default.removeObserver(obs) }
         endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.next(auto: true) }
         }
-        // 음원은 바로 시작, 영상(HLS)은 충분히 버퍼링하며 끊김 없이
-        avPlayer.automaticallyWaitsToMinimizeStalling = (mode == .video)
+        // 저장한 파일만 바로 시작. 스트리밍은 기다렸다 시작해야 한다
+        // (기다리지 않게 하면 준비가 끝나도 0초에 멈춘 채 안 움직였다)
+        if mode == .video {
+            // 첫 프레임을 빨리: 2초만 버퍼링, 자리 잡히면 기본값으로
+            avPlayer.automaticallyWaitsToMinimizeStalling = true
+            item.preferredForwardBufferDuration = 2
+            relaxVideoBuffering(item)
+        } else {
+            avPlayer.automaticallyWaitsToMinimizeStalling = (item.asset as? AVURLAsset)?.url.isFileURL != true
+        }
         // 노래(파일·m4a)일 때 실제 소리 크기를 재서 아일랜드 막대에 쓴다
         if mode == .audio { Task { await AudioMeter.install(on: item) } }
         avPlayer.replaceCurrentItem(with: item)
         if time > 0.5 {
             avPlayer.seek(to: CMTime(seconds: time, preferredTimescale: 600))
         }
-        avPlayer.play()
-        isPlaying = true
+        if play {
+            avPlayer.play()
+            isPlaying = true
+        }
         isLoading = false
         updateNowPlaying()
     }
@@ -603,9 +861,22 @@ final class Player {
         item.preferredPeakBitRate = 0
     }
 
+    /// 화질을 고르면 그 화질 목록으로 갈아끼운다 (최대 해상도 제한만으로는 위 화질로 안 올라간다)
     private func applyQuality() {
-        guard mode == .video, let item = avPlayer.currentItem else { return }
-        configure(item)
+        guard mode == .video, avPlayer.currentItem != nil, let info = video else { return }
+        let token = loadToken, want = quality
+        Task { @MainActor in
+            var src = info.hlsURL
+            if let want { src = await InnerTube.masterInfo(info.hlsURL, rewrite: true, maxHeight: want).url }
+            guard token == self.loadToken, want == self.quality, let old = self.avPlayer.currentItem else { return }
+            let wasPlaying = self.isPlaying
+            let at = old.currentTime().seconds
+            let item = HLSMaster.shared.item(for: src)
+            self.configure(item)
+            Task { await InnerTube.applyTracks(item) }
+            self.setItem(item, at: at.isFinite ? at : 0)
+            if !wasPlaying { self.avPlayer.pause(); self.isPlaying = false; self.updateNowPlaying() }
+        }
     }
 
     private func loadSubtitle() {
@@ -649,10 +920,10 @@ final class Player {
     @ObservationIgnored private var streamTasks: [String: Task<URL, Error>] = [:]
 
     /// 스트림 주소 (캐시 → 받는 중이면 그걸 기다림 → 새로 받기)
-    private func streamURL(for t: Track) async throws -> URL {
-        if let c = streamCache[t.id], Date().timeIntervalSince(c.at) < 3000 { return c.url }
-        if let task = streamTasks[t.id] { return try await task.value }
-        let task = Task { try await YTDLP.streamURL(for: t) }
+    private func streamURL(for t: Track, trace: TimingLog.Trace? = nil) async throws -> URL {
+        if let c = streamCache[t.id], Date().timeIntervalSince(c.at) < 3000 { trace?.src = "cache"; return c.url }
+        if let task = streamTasks[t.id] { trace?.src = "inflight"; return try await task.value }
+        let task = Task { try await YTDLP.streamURL(for: t, trace: trace) }
         streamTasks[t.id] = task
         defer { streamTasks[t.id] = nil }
         let u = try await task.value

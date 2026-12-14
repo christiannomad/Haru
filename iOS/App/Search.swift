@@ -9,6 +9,7 @@ struct SearchView: View {
     @State private var task: Task<Void, Never>?
     @State private var searched = ""
     @State private var recent: [String] = Store.shared.recentSearches
+    @State private var suggestions: [String] = []
 
     static let genres: [(String, String, Color)] = [
         (L("K-힙합", "K-Hip-Hop"), "한국 힙합", Color(red: 0.73, green: 0.36, blue: 0.13)),
@@ -30,7 +31,24 @@ struct SearchView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                if searched.isEmpty || query.isEmpty {
+                if !query.isEmpty && query != searched {
+                    // 입력 중: 검색어 자동완성
+                    ForEach(suggestions.isEmpty ? [query] : suggestions, id: \.self) { q in
+                        HStack(spacing: 12) {
+                            Image(systemName: "magnifyingglass").foregroundStyle(Color.spGray)
+                            Text(q).lineLimit(1)
+                            Spacer()
+                            // 검색하지 않고 입력창에만 채워서 이어서 쓰기
+                            Button { query = q + " " } label: { Image(systemName: "arrow.up.left").foregroundStyle(Color.spGray).frame(width: 44, height: 32) }
+                                .buttonStyle(.plain)
+                        }
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            query = q; run()
+                            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                        }
+                    }
+                } else if query.isEmpty || searched.isEmpty {
                     if !recent.isEmpty && query.isEmpty {
                         Text(L("최근 검색", "Recent Searches")).font(.system(size: 18, weight: .bold))
                         ForEach(recent, id: \.self) { q in
@@ -97,6 +115,28 @@ struct SearchView: View {
         .searchable(text: $query, prompt: Text(L("아티스트, 노래, 가사 등", "Artists, songs, lyrics and more")))
         .onSubmit(of: .search) { run() }
         .onChange(of: query) { _, q in if q.isEmpty { searched = ""; results = [] } }
+        .task(id: query) {
+            let q = query.trimmingCharacters(in: .whitespaces)
+            guard !q.isEmpty, query != searched else { suggestions = []; return }
+            try? await Task.sleep(for: .milliseconds(200))
+            guard !Task.isCancelled else { return }
+            let found = await Self.suggest(q)
+            if !Task.isCancelled { suggestions = found }
+        }
+    }
+
+    /// 유튜브 검색창의 자동완성 목록 (로그인 정보 없이)
+    private static func suggest(_ q: String) async -> [String] {
+        var c = URLComponents(string: "https://suggestqueries.google.com/complete/search")!
+        c.queryItems = [.init(name: "client", value: "firefox"), .init(name: "ds", value: "yt"), .init(name: "hl", value: ytHL),
+                        .init(name: "ie", value: "utf-8"), .init(name: "oe", value: "utf-8"), .init(name: "q", value: q)]
+        var req = URLRequest(url: c.url!, timeoutInterval: 5)
+        req.httpShouldHandleCookies = false
+        guard let (d, _) = try? await URLSession.shared.data(for: req),
+              let root = try? JSONSerialization.jsonObject(with: d) as? [Any], root.count > 1,
+              let list = root[1] as? [String] else { return [] }
+        var seen = Set<String>()
+        return list.filter { seen.insert($0).inserted }
     }
 
     private func run(_ override: String? = nil) {
@@ -105,8 +145,14 @@ struct SearchView: View {
         if override == nil {
             recent.removeAll { $0 == q }; recent.insert(q, at: 0); store.recentSearches = recent
         }
+        if searched != query { results = [] }   // 이전 검색 결과가 남아 보이지 않게
         task?.cancel(); loading = true; searched = query
         task = Task {
+            if override != nil {
+                let list = await YTAPI.playlistSongs(q)
+                guard !Task.isCancelled else { return }
+                if !list.isEmpty { results = list; loading = false; return }
+            }
             async let a = YouTubeSearch.search(q)
             async let b = YouTubeSearch.search(q + " topic")
             let (r1, r2) = await (a, b)

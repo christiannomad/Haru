@@ -8,8 +8,13 @@ struct PlayerLayerView: NSViewRepresentable {
 
     final class LayerView: NSView {
         let playerLayer = AVPlayerLayer()
+        private var readyObs: NSKeyValueObservation?
         override init(frame: NSRect) {
             super.init(frame: frame)
+            // 첫 프레임이 나올 준비가 되면 타이밍 로그에 기록
+            readyObs = playerLayer.observe(\.isReadyForDisplay, options: [.new]) { _, change in
+                if change.newValue == true { DispatchQueue.main.async { MainActor.assumeIsolated { TimingLog.videoLayerReady() } } }
+            }
             wantsLayer = true
             layer = CALayer()
             layer?.backgroundColor = NSColor.black.cgColor

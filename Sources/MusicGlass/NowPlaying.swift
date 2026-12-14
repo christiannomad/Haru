@@ -385,6 +385,7 @@ struct NowPlayingBackground: View {
     @Environment(\.colorScheme) private var scheme
     @State private var colors: [Color] = [Color(white: 0.18), Color(white: 0.08)]
     @State private var image: NSImage?
+    @State private var lights: [NSColor] = []
 
     var body: some View {
         ZStack {
@@ -394,6 +395,8 @@ struct NowPlayingBackground: View {
                     .opacity(0.28)
                     .blendMode(.softLight)
             }
+            // 앨범 색 빛 덩어리가 천천히 떠다닌다 (재생 중일 때만)
+            DriftingLights(colors: lights, moving: player.isPlaying)
             if scheme == .dark {
                 LinearGradient(colors: [.black.opacity(0.0), .black.opacity(0.22)], startPoint: .top, endPoint: .bottom)
             } else {
@@ -405,12 +408,134 @@ struct NowPlayingBackground: View {
         .allowsHitTesting(false)
         .task(id: (player.current?.id ?? "") + (player.current?.artist ?? "")) {
             guard let t = player.current, let raw = await ArtworkLoader.shared.image(for: t, large: false) else { return }
-            let (cs, blurred) = await Task.detached(priority: .utility) { (npPalette(raw), blurredBackdrop(raw)) }.value
+            let (cs, blurred, glow) = await Task.detached(priority: .utility) { (npPalette(raw), blurredBackdrop(raw), ambientColors(raw)) }.value
+            lights = glow
             withAnimation(.easeInOut(duration: 0.9)) {
                 if let cs { colors = cs.map { Color(nsColor: $0) } }
                 image = blurred
             }
         }
+    }
+}
+
+/// 앨범아트에서 서로 다른 색 3~4개 (빛 덩어리용)
+nonisolated func ambientColors(_ image: NSImage) -> [NSColor] {
+    guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return [] }
+    let n = 24
+    var px = [UInt8](repeating: 0, count: n * n * 4)
+    guard let ctx = CGContext(data: &px, width: n, height: n, bitsPerComponent: 8, bytesPerRow: n * 4,
+                              space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return [] }
+    ctx.draw(cg, in: CGRect(x: 0, y: 0, width: n, height: n))
+    var bins = [Double](repeating: 0, count: 12)
+    var sats = [Double](repeating: 0, count: 12)
+    for i in 0..<(n * n) {
+        let c = NSColor(red: CGFloat(px[i * 4]) / 255, green: CGFloat(px[i * 4 + 1]) / 255, blue: CGFloat(px[i * 4 + 2]) / 255, alpha: 1)
+        var h: CGFloat = 0, s: CGFloat = 0, v: CGFloat = 0
+        c.getHue(&h, saturation: &s, brightness: &v, alpha: nil)
+        guard s > 0.2, v > 0.15 else { continue }
+        let k = min(11, Int(h * 12))
+        bins[k] += Double(s * v); sats[k] += Double(s * s * v)
+    }
+    let top = bins.indices.filter { bins[$0] > 3 }.sorted { bins[$0] > bins[$1] }.prefix(4)
+    var out = top.map { k in
+        NSColor(hue: (CGFloat(k) + 0.5) / 12, saturation: min(0.9, max(0.55, CGFloat(sats[k] / bins[k]))), brightness: 0.95, alpha: 1)
+    }
+    // 흑백 커버는 은은한 흰빛, 색이 하나뿐이면 옆 색을 섞는다
+    if out.isEmpty { return [NSColor(white: 0.75, alpha: 1), NSColor(white: 0.45, alpha: 1), NSColor(white: 0.6, alpha: 1)] }
+    var shift: CGFloat = 0.09
+    while out.count < 3 {
+        var h: CGFloat = 0, s: CGFloat = 0, v: CGFloat = 0
+        out[0].getHue(&h, saturation: &s, brightness: &v, alpha: nil)
+        out.append(NSColor(hue: (h + shift + 1).truncatingRemainder(dividingBy: 1), saturation: s, brightness: v, alpha: 1))
+        shift = -shift
+    }
+    return out
+}
+
+/// 둥근 그라데이션 몇 장을 Core Animation 이 움직인다. 그림을 새로 그리지 않아서 CPU·메모리를 거의 안 쓴다.
+struct DriftingLights: NSViewRepresentable {
+    let colors: [NSColor]
+    let moving: Bool
+
+    final class Host: NSView {
+        var lights: [CAGradientLayer] = []
+        var colors: [NSColor] = []
+        var size = CGSize.zero
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func layout() {
+            super.layout()
+            if bounds.size != size { size = bounds.size; place() }
+        }
+        /// 창 크기에 맞춰 크기와 떠다니는 길을 다시 잡는다
+        func place() {
+            guard size.width > 0 else { return }
+            let w = size.width, h = size.height, d = max(w, h) * 0.85
+            let paths: [[CGPoint]] = [
+                [.init(x: 0.15, y: 0.8), .init(x: 0.55, y: 0.65), .init(x: 0.3, y: 0.25)],
+                [.init(x: 0.85, y: 0.25), .init(x: 0.5, y: 0.4), .init(x: 0.75, y: 0.8)],
+                [.init(x: 0.6, y: 0.95), .init(x: 0.9, y: 0.55), .init(x: 0.45, y: 0.1)],
+                [.init(x: 0.2, y: 0.15), .init(x: 0.1, y: 0.55), .init(x: 0.7, y: 0.35)],
+            ]
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            for (i, l) in lights.enumerated() {
+                let pts = paths[i % paths.count].map { CGPoint(x: $0.x * w, y: $0.y * h) }
+                l.frame = CGRect(x: 0, y: 0, width: d, height: d)
+                l.position = pts[0]
+                let move = CAKeyframeAnimation(keyPath: "position")
+                move.values = (pts + [pts[0]]).map { NSValue(point: $0) }
+                move.calculationMode = .cubicPaced
+                move.duration = 17 + Double(i) * 6
+                let breathe = CABasicAnimation(keyPath: "transform.scale")
+                breathe.fromValue = 0.8; breathe.toValue = 1.2
+                breathe.duration = 6 + Double(i) * 2; breathe.autoreverses = true
+                for (a, key) in [(move as CAAnimation, "move"), (breathe, "breathe")] {
+                    a.repeatCount = .infinity; a.isRemovedOnCompletion = false
+                    l.add(a, forKey: key)
+                }
+            }
+            CATransaction.commit()
+        }
+        func apply(_ new: [NSColor]) {
+            guard new != colors, let root = layer else { return }
+            colors = new
+            while lights.count < new.count {
+                let l = CAGradientLayer()
+                l.type = .radial
+                l.startPoint = CGPoint(x: 0.5, y: 0.5); l.endPoint = CGPoint(x: 1, y: 1)
+                root.addSublayer(l); lights.append(l)
+                size = .zero; needsLayout = true
+            }
+            CATransaction.begin(); CATransaction.setAnimationDuration(1.2)
+            for (i, l) in lights.enumerated() {
+                l.isHidden = i >= new.count
+                guard i < new.count else { continue }
+                l.colors = [0.6, 0.25, 0].map { new[i].withAlphaComponent($0).cgColor }
+            }
+            CATransaction.commit()
+        }
+        /// 일시정지하면 그 자리에 멈추고, 다시 틀면 이어서 움직인다
+        func setMoving(_ on: Bool) {
+            guard let l = layer, on != (l.speed != 0) else { return }
+            if on {
+                let paused = l.timeOffset
+                l.speed = 1; l.timeOffset = 0; l.beginTime = 0
+                l.beginTime = l.convertTime(CACurrentMediaTime(), from: nil) - paused
+            } else {
+                let now = l.convertTime(CACurrentMediaTime(), from: nil)
+                l.speed = 0; l.timeOffset = now
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> Host {
+        let v = Host()
+        v.wantsLayer = true
+        v.layer?.masksToBounds = true
+        return v
+    }
+    func updateNSView(_ v: Host, context: Context) {
+        v.apply(colors)
+        v.setMoving(moving)
     }
 }
 

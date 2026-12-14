@@ -55,15 +55,42 @@ struct ChannelAvatar: View {
             .overlay(Text(String(name.trimmingCharacters(in: .whitespaces).prefix(1)).uppercased())
                 .font(.system(size: size * 0.45, weight: .semibold)).foregroundStyle(.white))
             .overlay {
-                if let url { AsyncImage(url: url) { i in i.resizable().scaledToFill() } placeholder: { Color.clear } }
+                // 프로필 사진은 주소의 크기(=s88)를 화면에 맞게 키워 받는다
+                let big = url.flatMap { URL(string: $0.absoluteString.replacingOccurrences(of: #"=s\d+"#, with: "=s\(Int(size * 3))", options: .regularExpression)) }
+                if let big { AsyncImage(url: big) { i in i.resizable().scaledToFill() } placeholder: { Color.clear } }
             }
             .frame(width: size, height: size)
             .clipShape(Circle())
     }
 }
 
+/// 크게 보이는 썸네일용 고화질 그림. 화면에 필요한 크기로 줄여 두어 메모리를 아낀다
+enum SharpThumb {
+    private static let cache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>(); c.totalCostLimit = 48 << 20; return c
+    }()
+    static func cached(_ id: String) -> UIImage? { cache.object(forKey: id as NSString) }
+    static func load(_ id: String, pixels: CGFloat) async -> UIImage? {
+        if let c = cached(id) { return c }
+        // hq720 = 1280×720. 없는 영상은 maxres 를 한 번 더 보고, 그것도 없으면 기본 화질 그대로
+        for name in ["hq720", "maxresdefault"] {
+            guard !Task.isCancelled, let u = URL(string: "https://i.ytimg.com/vi/\(id)/\(name).jpg"),
+                  let (d, r) = try? await URLSession.shared.data(from: u), (r as? HTTPURLResponse)?.statusCode == 200,
+                  let raw = UIImage(data: d), raw.size.width > 480 else { continue }
+            let w = min(pixels, raw.size.width)
+            let img = await raw.byPreparingThumbnail(ofSize: CGSize(width: w, height: w * raw.size.height / raw.size.width)) ?? raw
+            cache.setObject(img, forKey: id as NSString, cost: (img.cgImage?.bytesPerRow ?? 0) * (img.cgImage?.height ?? 0))
+            return img
+        }
+        return nil
+    }
+}
+
 /// 16:9 썸네일 + 길이 배지
 struct VideoThumb: View {
+    @Environment(\.displayScale) private var scale
+    @State private var width: CGFloat = 0
+    @State private var sharp: (id: String, image: UIImage)?
     let track: Track
     var radius: CGFloat = 0
     var body: some View {
@@ -73,6 +100,17 @@ struct VideoThumb: View {
                 AsyncImage(url: track.fallbackThumbnailURL, transaction: Transaction(animation: .easeOut(duration: 0.2))) { ph in
                     if let i = ph.image { i.resizable().scaledToFill() }
                 }
+            }
+            // 기본 화질을 먼저 보여 주고, 크게 보이는 칸만 고화질로 덮는다
+            .overlay {
+                if let i = SharpThumb.cached(track.id) ?? (sharp?.id == track.id ? sharp?.image : nil) {
+                    Image(uiImage: i).resizable().scaledToFill()
+                }
+            }
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+            .task(id: "\(track.id) \(width * scale > 520)") {
+                guard width * scale > 520, let i = await SharpThumb.load(track.id, pixels: width * scale) else { return }
+                sharp = (track.id, i)
             }
             .clipped()
             .overlay(alignment: .bottomLeading) {
@@ -108,7 +146,7 @@ struct VideoCard: View {
         let ch = track.channel ?? track.artist
         let meta = YTMeta.line[track.id]
         VStack(alignment: .leading, spacing: 0) {
-            VideoThumb(track: track).contentShape(Rectangle()).onTapGesture(perform: onTap)
+            VideoThumb(track: track, radius: UIDevice.current.userInterfaceIdiom == .pad ? 12 : 0).contentShape(Rectangle()).onTapGesture(perform: onTap)
             HStack(alignment: .top, spacing: 12) {
                 if showAvatar {
                     Button { onChannel?() } label: { ChannelAvatar(name: ch, url: YTMeta.avatar[track.id]) }.buttonStyle(.plain)
@@ -125,6 +163,57 @@ struct VideoCard: View {
                 Image(systemName: "ellipsis").rotationEffect(.degrees(90)).font(.system(size: 14)).foregroundStyle(.white).padding(.top, 2)
             }
             .padding(.horizontal, 12).padding(.top, 12).padding(.bottom, 22)
+        }
+    }
+}
+
+/// 구독 버튼. 채널 열기 버튼과 따로 눌린다
+struct SubscribeButton: View {
+    /// 영상 화면에서는 videoID, 채널 화면에서는 channelID 만 준다
+    var videoID: String? = nil
+    var channelID: String? = nil
+    var wide = false
+    @State private var on = false
+    @State private var busy = false
+    var body: some View {
+        Button(action: toggle) {
+            Text(on ? L("구독중", "Subscribed") : L("구독", "Subscribe")).font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(on ? .white : .black)
+                .frame(maxWidth: wide ? .infinity : nil)
+                .padding(.horizontal, 14).padding(.vertical, wide ? 9 : 8)
+                .background(on ? Color.ytChip : Color.white, in: Capsule())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(busy)
+        .task(id: videoID ?? channelID) {
+            on = false
+            let state = videoID.map { ("next", ["videoId": $0]) } ?? channelID.map { ("browse", ["browseId": $0]) }
+            if let state, let v = await YTAccount.isSubscribed(state.0, state.1), !Task.isCancelled { on = v }
+        }
+    }
+    private func toggle() {
+        busy = true
+        let want = !on
+        Task {
+            defer { busy = false }
+            var id = channelID
+            if id == nil, let v = videoID { id = await YTAPI.channelID(forVideo: v) }
+            if let id, await YTAccount.setSubscribed(want, channelID: id) { on = want }
+            else { Downloads.shared.lastError = L("구독을 바꾸지 못했어요. 유튜브 로그인을 확인해 주세요", "Couldn't change subscription. Check your YouTube sign-in") }
+        }
+    }
+}
+
+/// 영상 목록: 아이패드는 유튜브 앱처럼 폭에 맞춰 2~3칸, 폰은 한 줄에 하나
+struct VideoGrid<Content: View>: View {
+    @ViewBuilder var content: Content
+    var body: some View {
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 320), spacing: 12, alignment: .top)], spacing: 4) { content }
+                .padding(.horizontal, 12)
+        } else {
+            LazyVStack(spacing: 0) { content }
         }
     }
 }
@@ -179,7 +268,8 @@ struct YouTubeFeed: View {
     private var feed: [Track] {
         switch chip {
         case 2: return (store.ytRecommended + store.ytLiked + store.ytHistory).filter(store.isMusic).uniquedByID()
-        case 3: return (store.videoRecent + store.ytHistory).uniquedByID()
+        // 계정 기록이 앞: 다른 기기에서 본 것도 본 순서대로 나온다
+        case 3: return (store.ytHistory + store.videoRecent).uniquedByID()
         case 4: return store.ytLiked
         case 6: return Downloads.shared.videos
         default: return (store.ytFresh + store.ytRecommended + store.ytHistory.prefix(20)).uniquedByID()
@@ -204,34 +294,26 @@ struct YouTubeFeed: View {
             .padding(.bottom, 12)
 
             if chip == 5 {
-                LazyVStack(alignment: .leading, spacing: 16) {
+                LazyVStack(alignment: .leading, spacing: 4) {
                     ForEach(store.ytPlaylists) { p in
                         if let t = store.ytPlaylistTracks[p.id], let first = t.first {
-                            Button { onWatch(first, t) } label: {
-                                HStack(alignment: .top, spacing: 12) {
-                                    ZStack(alignment: .bottomTrailing) {
-                                        VideoThumb(track: first, radius: 8).frame(width: 160)
-                                        Label("\(t.count)", systemImage: "list.bullet").font(.system(size: 11, weight: .semibold))
-                                            .padding(.horizontal, 5).padding(.vertical, 2)
-                                            .background(.black.opacity(0.8), in: RoundedRectangle(cornerRadius: 4)).padding(6)
-                                    }
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text(p.title).font(.system(size: 15, weight: .medium)).lineLimit(2)
-                                        Text(L("재생목록 · 동영상 \(t.count)개", "Playlist · \(t.count) videos")).font(.system(size: 12)).foregroundStyle(Color.ytGray)
-                                    }
-                                    Spacer(minLength: 0)
-                                }
-                                .padding(.horizontal, 12)
+                            NavigationLink { YTPlaylistView(title: p.title, tracks: t) } label: {
+                                PlaylistRow(thumb: first.fallbackThumbnailURL, title: p.title, subtitle: L("재생목록", "Playlist"), badge: "\(t.count)")
                             }.buttonStyle(.plain)
                         }
                     }
                 }
             } else {
                 let f = feed
-                LazyVStack(spacing: 0) {
-                    ForEach(Array(f.enumerated()), id: \.element.id) { i, t in
-                        VideoCard(track: t, onTap: { onWatch(t, f) }, onChannel: { onChannel(t) })
-                        if i == 1, chip == 0 { ShortsShelf() }
+                // 폰은 2개, 아이패드는 6개(2·3칸에 딱 맞게) 뒤에 쇼츠 줄
+                let head = chip == 0 ? (UIDevice.current.userInterfaceIdiom == .pad ? 6 : 2) : f.count
+                VideoGrid {
+                    ForEach(f.prefix(head)) { t in VideoCard(track: t, onTap: { onWatch(t, f) }, onChannel: { onChannel(t) }) }
+                }
+                if chip == 0, f.count >= 2 {
+                    ShortsShelf()
+                    VideoGrid {
+                        ForEach(f.dropFirst(head)) { t in VideoCard(track: t, onTap: { onWatch(t, f) }, onChannel: { onChannel(t) }) }
                     }
                 }
                 if f.isEmpty { Text(chip == 6 ? L("받은 동영상이 없어요. 영상 화면에서 '동영상 저장'을 눌러 보세요", "No downloads yet. Tap 'Save Video' on a video") : L("동영상이 없어요", "No videos")).foregroundStyle(Color.ytGray).frame(maxWidth: .infinity).padding(40) }
@@ -239,6 +321,7 @@ struct YouTubeFeed: View {
             Color.clear.frame(height: 80)
         }
         .fullScreenCover(isPresented: $shorts) { ShortsView() }
+        .task(id: chip) { if chip == 3 { await store.refreshHistory() } }
     }
 }
 
@@ -252,6 +335,8 @@ struct YTSearchView: View {
     @State private var query = ""
     @State private var channels: [YTChannelHit] = []
     @State private var videos: [Track] = []
+    @State private var next: String?
+    @State private var searched = ""
     @State private var loading = false
     @State private var watching: WatchItem?
     @State private var channel: String?
@@ -286,9 +371,15 @@ struct YTSearchView: View {
                         .padding(.horizontal, 24).padding(.vertical, 12)
                     }.buttonStyle(.plain)
                 }
-                ForEach(videos) { t in
-                    VideoCard(track: t, onTap: { watching = WatchItem(track: t, list: videos) },
-                              onChannel: { if let c = YTMeta.channelID[t.id] { channel = c } })
+                VideoGrid {
+                    ForEach(videos) { t in
+                        VideoCard(track: t, onTap: { watching = WatchItem(track: t, list: videos) },
+                                  onChannel: { if let c = YTMeta.channelID[t.id] { channel = c } })
+                    }
+                }
+                // 여기까지 내려오면 다음 묶음
+                if next != nil, !videos.isEmpty, !loading {
+                    ProgressView().frame(maxWidth: .infinity).padding().id(videos.count).task { await more() }
                 }
                 Color.clear.frame(height: 80)
             }
@@ -309,80 +400,34 @@ struct YTSearchView: View {
         recent.removeAll { $0 == q }; recent.insert(q, at: 0)
         UserDefaults.standard.set(Array(recent.prefix(20)), forKey: "ytRecentSearches")
         loading = true
+        searched = q; next = nil
         Task {
             let r = await YTAPI.searchAll(q)
-            channels = Array(r.channels.prefix(2)); videos = r.videos
+            guard searched == q else { return }
+            channels = Array(r.channels.prefix(2)); videos = r.videos; next = r.next
             loading = false
         }
+    }
+
+    /// 한 묶음이 쇼츠·중복뿐일 수 있어 새 영상이 나올 때까지 몇 번 더 받는다
+    private func more() async {
+        let q = searched
+        for _ in 0..<4 {
+            guard let token = next else { return }
+            let r = await YTAPI.searchMore(token)
+            guard searched == q, !Task.isCancelled else { return }
+            let have = Set(videos.map(\.id))
+            let new = r.videos.filter { !have.contains($0.id) }
+            next = r.next
+            if !new.isEmpty { videos += new; return }
+            if r.next == token { return }
+        }
+        next = nil
     }
 }
 
 // MARK: 채널
 
-struct ChannelView: View {
-    let channelID: String
-    var onPlay: ((Track, [Track]) -> Void)? = nil
-    @State private var ch: YTChannel?
-    @State private var loadingMore = false
-    @State private var watching: WatchItem?
-
-    var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 0) {
-                if let ch {
-                    if let b = ch.banner {
-                        Color.ytChip.aspectRatio(6.2, contentMode: .fit)
-                            .overlay { AsyncImage(url: b) { i in i.resizable().scaledToFill() } placeholder: { Color.ytChip } }
-                            .clipShape(RoundedRectangle(cornerRadius: 12))
-                            .padding(.horizontal, 16).padding(.bottom, 16)
-                    }
-                    HStack(alignment: .center, spacing: 16) {
-                        ChannelAvatar(name: ch.name, url: ch.avatar, size: 72)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(ch.name).font(.system(size: 22, weight: .bold)).lineLimit(2)
-                            Text(ch.handle).font(.system(size: 13, weight: .medium))
-                            Text([ch.subs, ch.videoCount].filter { !$0.isEmpty }.joined(separator: " · "))
-                                .font(.system(size: 12)).foregroundStyle(Color.ytGray)
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                    Text(L("구독", "Subscribe")).font(.system(size: 14, weight: .semibold)).foregroundStyle(.black)
-                        .frame(maxWidth: .infinity).padding(.vertical, 9).background(.white, in: Capsule())
-                        .padding(16)
-                    Text(L("동영상", "Videos")).font(.system(size: 15, weight: .semibold)).padding(.horizontal, 16).padding(.bottom, 4)
-                    Rectangle().fill(.white).frame(width: 60, height: 2).padding(.horizontal, 16).padding(.bottom, 12)
-                    ForEach(ch.videos) { t in
-                        VideoCard(track: t, showAvatar: false, onTap: {
-                            if let onPlay { onPlay(t, ch.videos) } else { watching = WatchItem(track: t, list: ch.videos) }
-                        })
-                        .onAppear { if t == ch.videos.last { more() } }
-                    }
-                    if loadingMore { ProgressView().frame(maxWidth: .infinity).padding() }
-                } else {
-                    ProgressView().frame(maxWidth: .infinity).padding(.top, 120)
-                }
-                Color.clear.frame(height: 80)
-            }
-        }
-        .background(Color.ytBG.ignoresSafeArea())
-        .navigationTitle(ch?.name ?? "")
-        .navigationBarTitleDisplayMode(.inline)
-        .foregroundStyle(.white)
-        .task(id: channelID) { if ch == nil { ch = await YTAPI.channel(channelID) } }
-        .watchOverlay($watching)
-    }
-
-    private func more() {
-        guard let c = ch, let t = c.next, !loadingMore else { return }
-        loadingMore = true
-        Task {
-            let (v, n) = await YTAPI.channelMore(t, channel: c.name)
-            ch?.videos += v.filter { x in !(ch?.videos.contains(x) ?? false) }
-            ch?.next = n
-            loadingMore = false
-        }
-    }
-}
 
 // MARK: 영상 재생 모델
 
@@ -399,15 +444,62 @@ final class VideoModel {
     var playing = false
     /// HLS 에 들어 있는 화질들 (세로 픽셀)
     var qualities: [Int] = []
+    var audioTracks: [MediaTrack] = []
+    var subtitles: [MediaTrack] = []
+    /// 고른 음성(nil = 원본)·자막(nil = 끔) 언어. 다음 영상에도 그대로
+    var audioLang: String? = UserDefaults.standard.string(forKey: "ytAudioLang") {
+        didSet { UserDefaults.standard.set(audioLang, forKey: "ytAudioLang"); reselect() }
+    }
+    var subLang: String? = UserDefaults.standard.string(forKey: "ytSubLang") {
+        didSet { UserDefaults.standard.set(subLang, forKey: "ytSubLang"); reselect() }
+    }
+    private func reselect() {
+        guard let item = av.currentItem else { return }
+        Task { await InnerTube.applyTracks(item, audio: audioLang, subtitle: subLang) }
+    }
     /// nil = 자동
     var maxHeight: Int? = UserDefaults.standard.object(forKey: "ytMaxHeight") as? Int {
-        didSet { UserDefaults.standard.set(maxHeight, forKey: "ytMaxHeight"); applyQuality() }
+        didSet { UserDefaults.standard.set(maxHeight, forKey: "ytMaxHeight"); if oldValue != maxHeight { Task { await applyQuality() } } }
     }
     var speed: Float = 1 { didSet { av.defaultRate = speed; if playing { av.rate = speed } } }
     /// 지금 실제로 나오는 화질
     var currentHeight: Int?
     @ObservationIgnored private var obs: Any?
+    @ObservationIgnored private var awake: NSKeyValueObservation?
     @ObservationIgnored private var videoID: String?
+    /// 닫힌 영상. 불러오던 작업이 나중에 끝나도 재생하지 않는다
+    @ObservationIgnored private var closed = false
+    func shutDown() { closed = true; av.pause(); av.replaceCurrentItem(with: nil); stopWeb() }
+
+    /// 유튜브가 거절해서 웹 플레이어로 트는 중 (YTPlayer·작은 창이 이 뷰를 보여준다)
+    var webMode = false
+    @ObservationIgnored private(set) var web: WebPlayer?
+    var isActive: Bool { webMode ? playing : av.timeControlStatus != .paused }
+    func pause() {
+        if webMode { web?.pause(); playing = false } else { av.pause() }
+    }
+    func resume() {
+        if webMode { web?.play(); playing = true } else { av.play(); if speed != 1 { av.rate = speed } }
+    }
+    private func startWeb(_ id: String) {
+        let w = web ?? WebPlayer()
+        web = w; webMode = true
+        w.onState = { [weak self] s in
+            guard let self, !closed, videoID == id else { return }
+            if s.started { loading = false }
+            if !s.ad { time = s.time; if s.duration > 0 { duration = s.duration } }
+            playing = !s.paused
+            UIApplication.shared.isIdleTimerDisabled = playing
+            if playing, Date().timeIntervalSince(lastSave) > 3 { lastSave = Date(); saveResume() }
+            VideoRemote.update(self)
+        }
+        w.load(id, at: VideoResume.position(id) ?? 0)
+    }
+    private func stopWeb() {
+        guard webMode else { return }
+        web?.stop(); webMode = false; playing = false
+        UIApplication.shared.isIdleTimerDisabled = false
+    }
     @ObservationIgnored private var lastSave = Date.distantPast
 
     /// 지금 위치를 이어 보기용으로 저장
@@ -417,6 +509,11 @@ final class VideoModel {
     }
 
     init() {
+        awake = KeepAwake.watch(av)
+        NotificationCenter.default.addObserver(forName: InnerTube.networkChanged, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { _ = Task { await self?.reconnect() } }
+        }
+        av.appliesMediaSelectionCriteriaAutomatically = false   // 음성·자막은 applyTracks 로 고른다
         obs = av.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { [weak self] t in
             MainActor.assumeIsolated {
                 guard let self else { return }
@@ -430,13 +527,33 @@ final class VideoModel {
         }
     }
 
-    private func applyQuality() {
-        guard let item = av.currentItem else { return }
-        if let h = maxHeight {
-            item.preferredMaximumResolution = CGSize(width: Double(h) * 16 / 9 + 2, height: Double(h) + 2)
-        } else {
-            item.preferredMaximumResolution = .zero
-        }
+    /// 지금 영상의 HLS 원본 주소 (받아 둔 파일이면 nil)
+    @ObservationIgnored private var hls: URL?
+
+    /// 화질을 골랐으면 그 화질 하나만 담은 목록으로 튼다. 상한만 거는 방식은 눈에 띄게 안 바뀐다
+    private func makeItem(_ u: URL) async -> AVPlayerItem {
+        let item: AVPlayerItem
+        if let h = maxHeight { item = HLSMaster.shared.item(for: await InnerTube.bestHLS(u, maxHeight: h)) }
+        else { item = AVPlayerItem(url: u) }
+        let tracks = await InnerTube.applyTracks(item, audio: audioLang, subtitle: subLang)
+        audioTracks = tracks.audio; subtitles = tracks.subtitles
+        return item
+    }
+
+    /// 보던 위치·재생 상태를 지키며 화질 바꾸기
+    private func applyQuality() async {
+        guard let u = hls, av.currentItem != nil else { return }
+        let id = videoID, want = maxHeight
+        let item = await makeItem(u)
+        guard !closed, videoID == id, maxHeight == want else { return }
+        let pos = av.currentTime()
+        let resume = av.timeControlStatus != .paused
+        av.replaceCurrentItem(with: item)
+        currentHeight = nil
+        await av.seek(to: pos, toleranceBefore: .zero, toleranceAfter: .zero)
+        guard !closed, videoID == id, resume else { return }
+        av.play()
+        if speed != 1 { av.rate = speed }
     }
 
     /// 마스터 재생목록에서 화질 목록 읽기
@@ -455,7 +572,9 @@ final class VideoModel {
         Store.shared.addVideoRecent(t)
         av.pause()
         av.replaceCurrentItem(with: nil)
-        views = nil; description = ""; failed = false; loading = true; time = 0; duration = t.duration ?? 0
+        stopWeb()
+        hls = nil
+        views = nil; description = ""; audioTracks = []; subtitles = []; failed = false; loading = true; time = 0; duration = t.duration ?? 0
         Task {
             if let local = Downloads.shared.localURL(t.id, .video) {
                 try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
@@ -467,21 +586,29 @@ final class VideoModel {
                 loading = false
                 return
             }
-            guard let root = await InnerTube.player(videoID: t.id),
-                  let s = (root["streamingData"] as? [String: Any])?["hlsManifestUrl"] as? String,
-                  let u = URL(string: s) else { failed = true; loading = false; return }
+            guard let root = await InnerTube.player(videoID: t.id, needHLS: true),
+                  let u = InnerTube.videoURL(root) else {
+                guard !closed, videoID == t.id else { return }
+                if InnerTube.refused { startWeb(t.id) } else { failed = true; loading = false }
+                return
+            }
+            guard !closed, videoID == t.id else { return }
             let d = root["videoDetails"] as? [String: Any]
             views = (d?["viewCount"] as? String).flatMap(Int.init)
             uploaded = await InnerTube.uploadText(videoID: t.id)
             description = d?["shortDescription"] as? String ?? ""
             if let c = d?["channelId"] as? String { YTMeta.channelID[t.id] = c }
+            guard !closed, videoID == t.id else { return }
             try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
-            av.replaceCurrentItem(with: AVPlayerItem(url: u))
+            let item = await makeItem(u)
+            guard !closed, videoID == t.id else { return }
+            hls = u
+            av.replaceCurrentItem(with: item)
             if let p = VideoResume.position(t.id) {
                 time = p
                 await av.seek(to: CMTime(seconds: p, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
             }
-            applyQuality()
+            guard !closed, videoID == t.id else { return }
             av.defaultRate = speed
             av.play()
             if speed != 1 { av.rate = speed }
@@ -490,11 +617,29 @@ final class VideoModel {
         }
     }
 
+    /// 네트워크가 바뀌었거나 재생이 실패했을 때: 주소를 새로 받아 보던 곳부터
+    private func reconnect(play: Bool? = nil) async {
+        guard !closed, !loading, !webMode, let id = videoID, Downloads.shared.localURL(id, .video) == nil else { return }
+        let resume = play ?? (failed || av.timeControlStatus != .paused)
+        let at = time
+        guard let root = await InnerTube.player(videoID: id, needHLS: true), let u = InnerTube.videoURL(root) else { return }
+        let item = await makeItem(u)
+        guard !closed, videoID == id else { return }
+        hls = u; failed = false
+        av.replaceCurrentItem(with: item)
+        await av.seek(to: CMTime(seconds: at, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        guard !closed, videoID == id, resume else { return }
+        av.play()
+        if speed != 1 { av.rate = speed }
+    }
+
     func toggle() {
+        if webMode { playing ? pause() : resume(); return }
+        if av.currentItem?.status == .failed { Task { await reconnect(play: true) }; return }
         if av.timeControlStatus == .paused { av.play(); if speed != 1 { av.rate = speed } } else { av.pause(); saveResume() }
         playing = av.timeControlStatus != .paused
     }
-    func seek(_ t: Double) { time = t; av.seek(to: CMTime(seconds: max(0, t), preferredTimescale: 600)) }
+    func seek(_ t: Double) { time = t; if webMode { web?.seek(t); return }; av.seek(to: CMTime(seconds: max(0, t), preferredTimescale: 600)) }
 }
 
 // MARK: 영상 플레이어 (유튜브처럼: 위로 밀면 전체화면, 아래로 밀면 원래대로/닫기)
@@ -506,11 +651,30 @@ struct YTPlayer: View {
     @State private var controls = true
     @State private var hideTask: Task<Void, Never>?
     @State private var scrub: Double?
-    @State private var drag: CGFloat = 0
+    /// 손을 떼거나 시스템이 손짓을 가로채면(제어센터) 저절로 0 으로 돌아온다
+    @GestureState(resetTransaction: Transaction(animation: .spring(duration: 0.3))) private var drag: CGFloat = 0
     @State private var skipFlash: (left: Bool, n: Int, id: UUID)?
     @State private var showSettings = false
 
     var body: some View {
+        if model.webMode, let web = model.web { webBody(web) } else { nativeBody }
+    }
+
+    /// 웹 플레이어로 틀 때: 조작은 유튜브 화면의 것을 쓰고, 내리기 버튼만 얹는다
+    private func webBody(_ web: WebPlayer) -> some View {
+        ZStack(alignment: .topLeading) {
+            Color.black
+            WebVideoView(player: web, active: !WatchState.shared.minimized)
+            if model.loading { ProgressView().tint(.white).controlSize(.large).frame(maxWidth: .infinity, maxHeight: .infinity) }
+            Button { fullscreen ? setFull(false) : onClose() } label: {
+                Image(systemName: "chevron.down").font(.system(size: 17, weight: .semibold))
+                    .frame(width: 34, height: 34).background(.black.opacity(0.55), in: Circle()).padding(6)
+            }
+            .buttonStyle(.plain).foregroundStyle(.white)
+        }
+    }
+
+    private var nativeBody: some View {
         ZStack {
             Color.black
             VideoLayer(player: model.av, fill: false, autoPiP: !WatchState.shared.minimized)
@@ -566,19 +730,21 @@ struct YTPlayer: View {
         .offset(y: drag)
         .simultaneousGesture(
             DragGesture(minimumDistance: 20)
-                .onChanged { v in
-                    guard abs(v.translation.height) > abs(v.translation.width) else { return }
+                .updating($drag) { v, drag, _ in
+                    // 전체화면에서 맨 위에서 시작한 건 제어센터·알림을 여는 손짓
+                    guard !(fullscreen && v.startLocation.y < 44),
+                          abs(v.translation.height) > abs(v.translation.width) else { return }
                     drag = fullscreen ? max(0, v.translation.height) * 0.4 : (v.translation.height > 0 ? v.translation.height * 0.5 : 0)
                 }
                 .onEnded { v in
-                    withAnimation(.spring(duration: 0.3)) { drag = 0 }
-                    guard abs(v.translation.height) > abs(v.translation.width) else { return }
+                    guard !(fullscreen && v.startLocation.y < 44),
+                          abs(v.translation.height) > abs(v.translation.width) else { return }
                     if v.translation.height < -50, !fullscreen { setFull(true) }
                     else if v.translation.height > 60 { if fullscreen { setFull(false) } else { onClose() } }
                 }
         )
         .onAppear { scheduleHide() }
-        .sheet(isPresented: $showSettings, onDismiss: scheduleHide) { QualitySheet(model: model).presentationDetents([.medium]) }
+        .sheet(isPresented: $showSettings, onDismiss: scheduleHide) { QualitySheet(model: model).presentationDetents([.medium, .large]) }
         .statusBarHidden(fullscreen)
         .persistentSystemOverlays(fullscreen ? .hidden : .automatic)
     }
@@ -594,7 +760,7 @@ struct YTPlayer: View {
                         Image(systemName: "chevron.down").font(.system(size: 20, weight: .semibold)).frame(width: 44, height: 44)
                     }
                     Spacer()
-                    Button { PiPHub.shared.start() } label: {
+                    Button { PiPHub.shared.start(model.av) } label: {
                         Image(systemName: "pip.enter").font(.system(size: 19, weight: .semibold)).frame(width: 44, height: 44)
                     }
                     Button { showSettings = true; hideTask?.cancel() } label: {
@@ -672,7 +838,8 @@ final class WatchState {
     var title = ""
     var channel = ""
     func open(_ w: WatchItem) {
-        if item != nil { model.saveResume(); model.av.pause() }
+        if item != nil { model.saveResume() }
+        model.shutDown()
         model = VideoModel()
         title = w.track.title; channel = w.track.channel ?? w.track.artist
         withAnimation(.spring(duration: 0.35)) { item = w; minimized = false }
@@ -680,7 +847,7 @@ final class WatchState {
     }
     func minimize() { withAnimation(.spring(duration: 0.35)) { minimized = true } }
     func expand() { withAnimation(.spring(duration: 0.35)) { minimized = false } }
-    func close() { withAnimation(.spring(duration: 0.3)) { item = nil; minimized = false }; VideoRemote.sync() }
+    func close() { model.saveResume(); model.shutDown(); withAnimation(.spring(duration: 0.3)) { item = nil; minimized = false }; VideoRemote.sync() }
 }
 
 extension View {
@@ -694,6 +861,13 @@ extension View {
 
 /// 앱 맨 위에 얹는 시청 화면 (전체 · 작은 창)
 struct WatchHost: View {
+    @Environment(\.horizontalSizeClass) private var width
+    /// 작은 창 아래 여백. 아이패드는 탭이 위에 있고, 노래 바는 곡이 있을 때만 있다
+    private var miniBottom: CGFloat {
+        let music = Player.shared.current != nil
+        if UIDevice.current.userInterfaceIdiom == .pad, width == .regular { return music ? 56 : 8 }
+        return music ? 128 : 66
+    }
     var body: some View {
         let s = WatchState.shared
         if let item = s.item {
@@ -703,51 +877,71 @@ struct WatchHost: View {
                     .opacity(s.minimized ? 0 : 1)
                     .offset(y: s.minimized ? 900 : 0)
                     .allowsHitTesting(!s.minimized)
-                if s.minimized { MiniVideo().padding(.horizontal, 10).padding(.bottom, 128).transition(.move(edge: .bottom).combined(with: .opacity)) }
+                if s.minimized { MiniVideo(bottom: miniBottom).transition(.scale(scale: 0.6, anchor: .bottomTrailing).combined(with: .opacity)) }
             }
         }
     }
 }
 
-/// 작은 창: 영상 + 제목 + 재생/닫기. 누르면 다시 크게, 아래로 밀면 닫기
+/// 작은 창: 유튜브 앱처럼 화면 위에 떠 있는 영상. 끌어서 모서리로 옮기고, 누르면 다시 크게, 바깥으로 밀면 닫기
 struct MiniVideo: View {
-    @State private var drag: CGFloat = 0
+    /// 아래 모서리에 있을 때 탭 바·노래 바를 피하는 여백
+    let bottom: CGFloat
+    @State private var drag: CGSize = .zero
+    @AppStorage("miniLeft") private var left = false
+    @AppStorage("miniTop") private var top = false
+
+    private var corner: Alignment { top ? (left ? .topLeading : .topTrailing) : (left ? .bottomLeading : .bottomTrailing) }
+
     var body: some View {
         let s = WatchState.shared
-        HStack(spacing: 10) {
-            VideoLayer(player: s.model.av, fill: false)
-                .frame(width: 112, height: 63).background(Color.black)
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            VStack(alignment: .leading, spacing: 2) {
-                Text(s.title).font(.system(size: 13, weight: .semibold)).lineLimit(1)
-                Text(s.channel).font(.system(size: 12)).foregroundStyle(Color.ytGray).lineLimit(1)
+        let w: CGFloat = UIDevice.current.userInterfaceIdiom == .pad ? 380 : 220
+        Group {
+            if s.model.webMode, let web = s.model.web { WebVideoView(player: web).allowsHitTesting(false) }
+            else { VideoLayer(player: s.model.av, fill: false) }
+        }
+            .frame(width: w, height: w * 9 / 16)
+            .background(Color.black)
+            .overlay {
+                Button { s.model.playing ? s.model.pause() : s.model.resume() } label: {
+                    Image(systemName: s.model.playing ? "pause.fill" : "play.fill").font(.system(size: 22))
+                        .frame(width: 48, height: 48).background(.black.opacity(0.45), in: Circle())
+                }
             }
-            Spacer(minLength: 0)
-            Button { s.model.playing ? s.model.av.pause() : s.model.av.play() } label: {
-                Image(systemName: s.model.playing ? "pause.fill" : "play.fill").font(.system(size: 20)).frame(width: 40, height: 44)
-            }.buttonStyle(.plain)
-            Button { s.close() } label: {
-                Image(systemName: "xmark").font(.system(size: 18, weight: .semibold)).frame(width: 40, height: 44)
-            }.buttonStyle(.plain)
-        }
-        .foregroundStyle(.white)
-        .padding(6)
-        .background(Color(white: 0.13), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(alignment: .bottom) {
-            GeometryReader { g in
-                Rectangle().fill(Color.ytRed).frame(width: g.size.width * (s.model.duration > 0 ? s.model.time / s.model.duration : 0), height: 2)
-            }.frame(height: 2).padding(.horizontal, 10)
-        }
-        .shadow(color: .black.opacity(0.5), radius: 12, y: 4)
-        .offset(y: drag)
-        .contentShape(Rectangle())
-        .onTapGesture { s.expand() }
-        .gesture(DragGesture()
-            .onChanged { v in drag = v.translation.height }
-            .onEnded { v in
-                if v.translation.height > 50 { s.close() } else if v.translation.height < -40 { s.expand() }
-                withAnimation(.spring(duration: 0.3)) { drag = 0 }
-            })
+            .overlay(alignment: .topTrailing) {
+                Button { s.close() } label: {
+                    Image(systemName: "xmark").font(.system(size: 14, weight: .bold))
+                        .frame(width: 30, height: 30).background(.black.opacity(0.55), in: Circle()).padding(4)
+                }
+            }
+            .overlay(alignment: .bottomLeading) {
+                Rectangle().fill(Color.ytRed).frame(width: w * (s.model.duration > 0 ? min(1, s.model.time / s.model.duration) : 0), height: 3)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.white)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .shadow(color: .black.opacity(0.55), radius: 14, y: 6)
+            .contentShape(Rectangle())
+            .onTapGesture { s.expand() }
+            // 창이 손가락을 따라 움직이므로 화면 기준 좌표로 잰다
+            .gesture(DragGesture(coordinateSpace: .global)
+                .onChanged { v in drag = v.translation }
+                .onEnded { v in
+                    let dx = v.translation.width, dy = v.translation.height
+                    let out = (left ? -dx : dx) > 90 || (!top && dy > 70)
+                    withAnimation(.spring(duration: 0.3)) {
+                        drag = .zero
+                        if out { return }
+                        if abs(dx) > 70 { left = dx < 0 }
+                        if abs(dy) > 120 { top = dy < 0 }
+                    }
+                    if out { s.close() }
+                })
+            .offset(drag)
+            .padding(.horizontal, 12)
+            .padding(.top, 8)
+            .padding(.bottom, bottom)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: corner)
     }
 }
 
@@ -767,6 +961,8 @@ struct VideoWatchView: View {
     let start: Track
     @State var list: [Track]
     @State private var current: Track?
+    @State private var related: [Track] = []
+    @State private var relatedNext: String?
     private let model: VideoModel
     @State private var showDesc = false
     @State private var info = YTWatchInfo()
@@ -774,6 +970,9 @@ struct VideoWatchView: View {
     @State private var showComments = false
     @State private var fullscreen = false
     @State private var channel: String?
+    /// 처음 영상을 이미 불렀는지. 채널 화면에서 돌아올 때도 onAppear 가 다시 온다
+    @State private var started = false
+    @State private var wasPlaying = false
 
     init(start: Track, list: [Track]) {
         self.start = start
@@ -809,6 +1008,12 @@ struct VideoWatchView: View {
         }
         .sheet(isPresented: $showComments) { CommentsSheet(videoID: t.id, countText: info.commentCount) }
         .task(id: t.id) {
+            related = []; relatedNext = nil
+            let r = await YTAPI.related(t.id)
+            guard !Task.isCancelled else { return }
+            related = r.videos; relatedNext = r.next
+        }
+        .task(id: t.id) {
             info = YTWatchInfo(); firstComment = nil
             let i = await YTAPI.watchInfo(t.id)
             info = i
@@ -816,12 +1021,18 @@ struct VideoWatchView: View {
         }
         .onAppear {
             if player.isPlaying { player.togglePlay() }
-            model.load(start)
-            store.recordVideo(start)
+            if !started {
+                started = true
+                model.load(start)
+                store.recordVideo(start)
+            } else if wasPlaying {
+                model.resume()
+            }
         }
         .onDisappear {
+            wasPlaying = model.isActive
             model.saveResume()
-            model.av.pause()
+            model.pause()
             Orientation.set(landscape: false)
             try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
         }
@@ -834,7 +1045,7 @@ struct VideoWatchView: View {
 
     private func details(_ t: Track) -> some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
+            LazyVStack(alignment: .leading, spacing: 0) {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(t.title).font(.system(size: 18, weight: .bold)).lineLimit(showDesc ? nil : 2)
                     HStack(spacing: 4) {
@@ -848,25 +1059,26 @@ struct VideoWatchView: View {
                 .contentShape(Rectangle())
                 .onTapGesture { withAnimation { showDesc.toggle() } }
 
+                HStack(spacing: 10) {
                 Button { openChannel(t) } label: {
                     HStack(spacing: 10) {
                         ChannelAvatar(name: t.channel ?? t.artist, url: info.ownerAvatar ?? YTMeta.avatar[t.id], size: 36)
                         Text(t.channel ?? t.artist).font(.system(size: 15, weight: .semibold)).lineLimit(1)
                         if let s = info.subscribers { Text(s).font(.system(size: 12)).foregroundStyle(Color.ytGray).lineLimit(1) }
-                        Spacer()
-                        Text(L("구독", "Subscribe")).font(.system(size: 14, weight: .semibold)).foregroundStyle(.black)
-                            .padding(.horizontal, 14).padding(.vertical, 8).background(.white, in: Capsule())
+                        Spacer(minLength: 0)
                     }
-                    .padding(.horizontal, 12)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                SubscribeButton(videoID: t.id)
+                }
+                .padding(.horizontal, 12)
 
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         pill(store.isFavorite(t) ? "hand.thumbsup.fill" : "hand.thumbsup", L("좋아요", "Like")) { store.toggleFavorite(t) }
                         pill("music.note", L("음악으로 듣기", "Listen as Music")) {
-                            model.av.pause()
+                            model.pause()
                             player.play([t], at: 0, context: "YouTube")
                             WatchState.shared.close()
                         }
@@ -911,13 +1123,27 @@ struct VideoWatchView: View {
                         .padding(.horizontal, 12).padding(.bottom, 12)
                 }
 
-                LazyVStack(spacing: 0) {
-                    ForEach(list.filter { $0.id != t.id }) { n in
+                VideoGrid {
+                    // 관련 영상을 못 받으면 들어온 목록이라도 보여 준다
+                    ForEach(related.isEmpty ? list.filter { $0.id != t.id } : related) { n in
                         VideoCard(track: n, onTap: { switchTo(n) }, onChannel: { openChannel(n) })
                     }
                 }
+                if relatedNext != nil, !related.isEmpty {
+                    ProgressView().frame(maxWidth: .infinity).padding().id(related.count).task { await moreRelated(t.id) }
+                }
             }
         }
+    }
+
+    private func moreRelated(_ id: String) async {
+        guard let token = relatedNext else { return }
+        let r = await YTAPI.related(id, token: token)
+        guard (current ?? start).id == id, !Task.isCancelled else { return }
+        let have = Set(related.map(\.id))
+        let new = r.videos.filter { !have.contains($0.id) }
+        related += new
+        relatedNext = new.isEmpty ? nil : r.next
     }
 
     private func openChannel(_ t: Track) {
@@ -942,7 +1168,7 @@ struct VideoWatchView: View {
 struct QualitySheet: View {
     @Bindable var model: VideoModel
     @Environment(\.dismiss) private var dismiss
-    @State private var page = 0   // 0 메인 · 1 화질 · 2 속도
+    @State private var page = 0   // 0 메인 · 1 화질 · 2 속도 · 3 음성 · 4 자막
 
     var body: some View {
         NavigationStack {
@@ -957,6 +1183,15 @@ struct QualitySheet: View {
                 case 2:
                     ForEach([0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2] as [Float], id: \.self) { r in
                         row(r == 1 ? L("보통", "Normal") : String(format: "%gx", r), selected: model.speed == r) { model.speed = r; dismiss() }
+                    }
+                case 3:
+                    ForEach(model.audioTracks) { t in
+                        row(audioName(t), selected: model.audioLang.map { $0 == t.id } ?? t.original) { model.audioLang = t.original ? nil : t.id; dismiss() }
+                    }
+                case 4:
+                    row(L("끄기", "Off"), selected: model.subLang == nil) { model.subLang = nil; dismiss() }
+                    ForEach(model.subtitles) { t in
+                        row(t.name, selected: model.subLang == t.id) { model.subLang = t.id; dismiss() }
                     }
                 default:
                     Button { page = 1 } label: {
@@ -976,10 +1211,16 @@ struct QualitySheet: View {
                             Image(systemName: "chevron.right").font(.caption).foregroundStyle(Color.ytGray)
                         }
                     }
+                    menu(3, L("음성 (번역)", "Audio Track"), "waveform",
+                         model.audioTracks.count < 2 ? L("원본", "Original") : (model.audioTracks.first { $0.id == model.audioLang }.map(audioName) ?? L("원본", "Original")),
+                         enabled: model.audioTracks.count > 1)
+                    menu(4, L("자막", "Captions"), "captions.bubble",
+                         model.subtitles.isEmpty ? L("없음", "None") : (model.subtitles.first { $0.id == model.subLang }?.name ?? L("끄기", "Off")),
+                         enabled: !model.subtitles.isEmpty)
                 }
             }
             .foregroundStyle(.white)
-            .navigationTitle(page == 1 ? L("동영상 화질", "Video Quality") : page == 2 ? L("재생 속도", "Playback Speed") : L("설정", "Settings"))
+            .navigationTitle([L("설정", "Settings"), L("동영상 화질", "Video Quality"), L("재생 속도", "Playback Speed"), L("음성 (번역)", "Audio Track"), L("자막", "Captions")][page])
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 if page != 0 {
@@ -987,6 +1228,22 @@ struct QualitySheet: View {
                 }
             }
         }
+    }
+
+    private func audioName(_ t: MediaTrack) -> String {
+        t.name + (t.original ? L(" (원본)", " (original)") : L(" (AI 더빙)", " (dubbed)"))
+    }
+
+    private func menu(_ to: Int, _ title: String, _ icon: String, _ value: String, enabled: Bool) -> some View {
+        Button { page = to } label: {
+            HStack {
+                Label(title, systemImage: icon)
+                Spacer()
+                Text(value).foregroundStyle(Color.ytGray).lineLimit(1)
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(Color.ytGray)
+            }
+        }
+        .disabled(!enabled)
     }
 
     private func label(_ h: Int) -> String {
@@ -1034,6 +1291,17 @@ struct QualitySheet: View {
     @discardableResult
     static func handle(_ cmd: Cmd) -> Bool {
         guard active else { return false }
+        if model.webMode {
+            switch cmd {
+            case .play: model.resume()
+            case .pause: model.pause()
+            case .toggle: model.playing ? model.pause() : model.resume()
+            case .skip(let d): model.seek(max(0, model.time + d))
+            case .seek(let t): model.seek(t)
+            }
+            lastUpdate = .distantPast
+            return true
+        }
         let av = model.av
         switch cmd {
         case .play: av.play(); if model.speed != 1 { av.rate = model.speed }

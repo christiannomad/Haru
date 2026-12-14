@@ -6,16 +6,28 @@ struct HomeView: View {
     @State private var mixes: [Mix] = []
     @State private var artists: [ArtistEntry] = []
 
+    @State private var spotifyLogin = false
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 30) {
-                HStack {
-                    Text(store.spotifyStatus ?? "").font(.footnote).foregroundStyle(.secondary)
-                    Spacer()
-                    Button { Task { await store.refreshSpotify() } } label: {
-                        if store.spotifyRefreshing { ProgressView() } else { Label(L("스포티파이 새로고침", "Refresh Spotify"), systemImage: "arrow.clockwise") }
-                    }.font(.footnote)
-                }.padding(.horizontal, 20)
+                if !store.spotifyLiked.isEmpty || SpotifyLogin.clientID != nil {
+                    HStack {
+                        Text(store.spotifyStatus ?? "").font(.footnote).foregroundStyle(.secondary)
+                        Spacer()
+                        Button {
+                            if store.spotifyLoggedIn || SpotifyLogin.clientID == nil { Task { await store.refreshSpotify() } }
+                            else { spotifyLogin = true }
+                        } label: {
+                            if store.spotifyRefreshing { ProgressView() }
+                            else if store.spotifyLoggedIn { Label(L("스포티파이 새로고침", "Refresh Spotify"), systemImage: "arrow.clockwise") }
+                            else { Label(L("스포티파이 로그인", "Log in to Spotify"), systemImage: "person.crop.circle") }
+                        }.font(.footnote)
+                    }.padding(.horizontal, 20)
+                    .sheet(isPresented: $spotifyLogin) {
+                        SpotifyLoginSheet { code, verifier in Task { await store.finishSpotifyLogin(code: code, verifier: verifier) } }
+                    }
+                }
                 // 추천 (큰 카드)
                 if !mixes.isEmpty {
                     VStack(alignment: .leading, spacing: 12) {
@@ -149,8 +161,9 @@ struct HomeView: View {
                     .frame(width: 32, height: 32)
             }
         }
-        .refreshable { await store.refreshSpotify() }
+        .refreshable { await store.refreshSpotify(); await store.syncYouTube() }
         .task { await store.refreshSpotify() }
+        .task { if store.ytLiked.isEmpty { await store.syncYouTube() } }
         .onAppear {
             if mixes.isEmpty { mixes = store.mixes }
             if artists.isEmpty { artists = store.artists }
@@ -252,7 +265,7 @@ struct PlaylistsGrid: View {
             r.append(PlaylistEntry(id: "liked", title: L("좋아요 표시한 곡", "Liked Songs"), subtitle: L("스포티파이", "Spotify"), cover: .liked, tracks: store.spotifyLiked.map(store.track(for:))))
         }
         if let f = store.favorites.first {
-            r.append(PlaylistEntry(id: "fav", title: L("즐겨찾기", "Favorites"), subtitle: "MusicGlass", cover: .track(f), tracks: store.favorites))
+            r.append(PlaylistEntry(id: "fav", title: L("즐겨찾기", "Favorites"), subtitle: "Haru", cover: .track(f), tracks: store.favorites))
         }
         for p in store.spotifyPlaylists {
             if let t = store.spotifyPlaylistTracks[p.id] {

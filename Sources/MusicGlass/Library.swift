@@ -44,7 +44,7 @@ final class Library {
 
     /// 예전 버전이 "Release"를 아티스트로 저장한 곡은 다시 알아내도록 비운다.
     private static func migrate(_ t: Track) -> Track {
-        var t = t
+        var t = AppPaths.matchFixes[t.id] ?? t
         if t.artist == "Release" { t.artist = ""; t.channel = "Release - Topic" }
         return t
     }
@@ -133,6 +133,7 @@ final class Library {
         videoRecent.insert(t, at: 0)
         if videoRecent.count > 200 { videoRecent.removeLast(videoRecent.count - 200) }
         save()
+        Task { await YouTubeAccount.shared.markWatched(t) }
     }
 
     func removeVideoRecent(_ t: Track) {

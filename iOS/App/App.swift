@@ -45,7 +45,7 @@ struct RootView: View {
             Tab(value: 4, role: .search) { NavigationStack { SearchView() } }
         }
         .tint(.am)
-        .modifier(MiniAccessory(show: tab != 2, open: { showNowPlaying = true }, ns: ns))
+        .modifier(MiniAccessory(show: tab != 2 && player.current != nil, open: { showNowPlaying = true }, ns: ns))
         .tabBarMinimizeBehavior(.onScrollDown)
         .fullScreenCover(isPresented: $showNowPlaying) {
             NavigationStack { NowPlayingView().toolbar(.hidden, for: .navigationBar) }
@@ -70,7 +70,8 @@ struct Artwork: View {
         Color.amCard
             .overlay {
                 AsyncImage(url: url, transaction: Transaction(animation: .easeOut(duration: 0.2))) { ph in
-                    if let img = ph.image { img.resizable().scaledToFill() }
+                    // 유튜브 hqdefault 는 위아래 검은 띠(4:3)와 좌우 여백이 있다 → 가운데 정사각형(앨범아트)만 보이게 키운다
+                    if let img = ph.image { img.resizable().scaledToFill().scaleEffect(url?.lastPathComponent == "hqdefault.jpg" ? 4.0 / 3 : 1) }
                     else { Image(systemName: "music.note").font(.title2).foregroundStyle(.white.opacity(0.25)) }
                 }
             }

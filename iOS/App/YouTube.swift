@@ -44,6 +44,58 @@ enum YouTubeSearch {
         return out.filter { seen.insert($0.id).inserted }
     }
 
+    // MARK: YouTube Music 앨범
+
+    static func albumTrack(title: String, artist: String, duration: Double?) async -> Track? {
+        let name = primaryArtist(artist), art = flatText(name)
+        let core = flatText(Lyrics.cleanTitle(title).replacingOccurrences(of: #"\s*[\(\[].*$"#, with: "", options: .regularExpression))
+        guard !art.isEmpty, !core.isEmpty, let found = await music("search", ["query": "\(name) \(Lyrics.cleanTitle(title))"]) else { return nil }
+        var albums: [String] = []
+        each(found, "browseId") { if let id = $0 as? String, id.hasPrefix("MPRE"), !albums.contains(id) { albums.append(id) } }
+        for album in albums.prefix(3) {
+            guard let page = await music("browse", ["browseId": album]) else { continue }
+            var byArtist = false
+            each(page, "musicResponsiveHeaderRenderer") { h in
+                each(h, "text") { if let s = $0 as? String, flatText(s).contains(art) { byArtist = true } }
+            }
+            guard byArtist else { continue }
+            var hit: Track?
+            each(page, "musicResponsiveListItemRenderer") { o in
+                guard hit == nil, let r = o as? [String: Any], let id = (r["playlistItemData"] as? [String: Any])?["videoId"] as? String else { return }
+                var cols: [String] = [], length = ""
+                each(r["flexColumns"] ?? [], "runs") { cols.append((($0 as? [[String: Any]]) ?? []).compactMap { $0["text"] as? String }.joined()) }
+                each(r["fixedColumns"] ?? [], "runs") { length = (($0 as? [[String: Any]])?.first?["text"] as? String) ?? "" }
+                let d = parseLength(length)
+                guard let t = cols.first, flatText(t).contains(core) else { return }
+                if let want = duration { guard let d, abs(d - want) <= 8 else { return } } else { guard flatText(t) == core else { return } }
+                hit = Track(id: id, title: t, artist: name, duration: d, channel: "\(name) - Topic")
+            }
+            if let hit { return hit }
+        }
+        return nil
+    }
+
+    private static func music(_ endpoint: String, _ body: [String: Any]) async -> Any? {
+        var b = body
+        b["context"] = ["client": ["clientName": "WEB_REMIX", "clientVersion": "1.20251201.01.00", "hl": ytHL, "gl": "KR"]]
+        var req = URLRequest(url: URL(string: "https://music.youtube.com/youtubei/v1/\(endpoint)?prettyPrint=false")!)
+        req.httpMethod = "POST"
+        req.httpBody = try? JSONSerialization.data(withJSONObject: b)
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("https://music.youtube.com", forHTTPHeaderField: "Origin")
+        req.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+        guard let (d, _) = try? await session.data(for: req) else { return nil }
+        return try? JSONSerialization.jsonObject(with: d)
+    }
+
+    /// JSON 안에서 key 를 가진 값을 순서대로 모두
+    private static func each(_ o: Any, _ key: String, _ f: (Any) -> Void) {
+        if let d = o as? [String: Any] {
+            if let v = d[key] { f(v) }
+            for (k, v) in d where k != key { each(v, key, f) }
+        } else if let a = o as? [Any] { for v in a { each(v, key, f) } }
+    }
+
     static func parseLength(_ s: String) -> Double? {
         let parts = s.split(separator: ":").compactMap { Double($0) }
         guard !parts.isEmpty else { return nil }
@@ -51,6 +103,16 @@ enum YouTubeSearch {
     }
 
     /// 곡 이름·가수·길이로 공식 음원(가능하면 "- Topic") 찾기
+    /// 제목만 같은 남의 노래를 거른다: 가수가 맞거나 길이가 거의 같아야 같은 곡으로 본다
+    static func sameSong(title: String, artist: String, duration: Double?, _ c: Track) -> Bool {
+        let art = flatText(primaryArtist(artist)), by = flatText(c.artist), ch = flatText(c.channel ?? "")
+        if !art.isEmpty, ch.contains(art) || by.contains(art) { return true }
+        // 뮤비는 올린 채널이 가수가 아닐 수 있어 제목에 가수 이름이 있는지도 본다
+        if !by.isEmpty, art.contains(by) || flatText(title).contains(by) { return true }
+        if let d = duration, let cd = c.duration { return abs(d - cd) <= 8 }
+        return false
+    }
+
     static func findOfficial(title: String, artist: String, duration: Double?) async -> Track? {
         let core = flatText(Lyrics.cleanTitle(title).replacingOccurrences(of: #"\s*[\(\[].*$"#, with: "", options: .regularExpression))
         let art = primaryArtist(artist)
@@ -75,9 +137,19 @@ enum YouTubeSearch {
             if c.title.range(of: karaoke, options: .regularExpression) != nil, title.range(of: karaoke, options: .regularExpression) == nil { s -= 30 }   // 일본 노래면 후보가 다 가나라 순위가 안 바뀐다
             return s
         }
-        let best = found.prefix(12).map { ($0, score($0)) }.max { $0.1 < $1.1 }
-        guard let best, best.1 >= 6 else { return nil }
-        return best.0
+        let best = found.prefix(12).filter { sameSong(title: title, artist: artist, duration: duration, $0) }.map { ($0, score($0)) }.max { $0.1 < $1.1 }
+        if let best, best.1 >= 6, best.0.isArtTrack, best.0.channel != "Release - Topic" { return best.0 }
+        // 일반 검색에 음원(Topic)이 안 나오는 새 앨범이 있다 → YouTube Music 앨범 수록곡에서 찾는다
+        if let t = await albumTrack(title: title, artist: artist, duration: duration) { return t }
+        if let best, best.1 >= 6 { return best.0 }
+        // 음원(Topic)이 아직 없는 곡: 가수 채널·제목·길이가 모두 맞는 뮤비라도 튼다
+        guard let d = duration, !art.isEmpty, !core.isEmpty else { return nil }
+        let other = #"(?i)instrumental|karaoke|\binst\b|\blive\b|teaser|cover|반주|노래방|라이브|커버|티저"#
+        return found.prefix(12).first { c in
+            flatText(c.channel ?? "").contains(flatText(art)) && flatText(c.title).contains(core)
+                && c.duration.map { abs($0 - d) <= 8 } == true
+                && (c.title.range(of: other, options: .regularExpression) == nil || title.range(of: other, options: .regularExpression) != nil)
+        }
     }
 }
 

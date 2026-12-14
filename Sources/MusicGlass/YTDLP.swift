@@ -67,6 +67,10 @@ enum YTDLP {
         }
         var changed = false
         for i in entries.indices {
+            // 공식 아티스트 채널은 음원과 무대 영상이 같이 올라온다 → 제목이 영상 같으면 음원으로 치지 않는다
+            let title = (entries[i]["title"] as? String ?? "").lowercased()
+            if ["showcase", "stage", "performance", "fancam", "직캠", "무대", "teaser", "festival", "concert", "콘서트", "live", "라이브",
+                "m/v", "[mv]", "official mv", "music video", "special clip"].contains(where: title.contains) { continue }
             guard let ch = entries[i]["channel"] as? String, !ch.hasSuffix(" - Topic"),
                   let cid = entries[i]["channel_id"] as? String, await topicCache.get(cid) == true else { continue }
             entries[i]["channel"] = ch + " - Topic"
@@ -140,6 +144,43 @@ enum YTDLP {
         return parseEntries(json)
     }
 
+    /// YouTube Music 이 직접 만든 추천 재생목록을 찾아 그 곡들을 돌려준다.
+    static func playlistSearch(_ q: String) async -> [Track] {
+        let body: [String: Any] = [
+            "context": ["client": ["clientName": "WEB_REMIX", "clientVersion": "1.20251201.01.00", "hl": "ko", "gl": "KR"]],
+            "query": q, "params": "EgeKAQQoADgBahAQDhAKEAkQEBAREBUQBBAF",   // 추천 재생목록만
+        ]
+        var req = URLRequest(url: URL(string: "https://music.youtube.com/youtubei/v1/search?prettyPrint=false")!, timeoutInterval: 8)
+        req.httpMethod = "POST"
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("https://music.youtube.com", forHTTPHeaderField: "Origin")
+        req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
+        guard let (d, _) = try? await URLSession.shared.data(for: req),
+              let root = try? JSONSerialization.jsonObject(with: d) else { return [] }
+        var ids: [String] = []
+        func walk(_ o: Any) {
+            if let dct = o as? [String: Any] {
+                if let item = dct["musicResponsiveListItemRenderer"] as? [String: Any],
+                   let nav = item["navigationEndpoint"] as? [String: Any],
+                   let browse = (nav["browseEndpoint"] as? [String: Any])?["browseId"] as? String, browse.hasPrefix("VL") {
+                    ids.append(String(browse.dropFirst(2)))
+                    return
+                }
+                dct.values.forEach(walk)
+            } else if let arr = o as? [Any] { arr.forEach(walk) }
+        }
+        walk(root)
+        for id in ids.prefix(3) {
+            let url = "https://www.youtube.com/playlist?list=\(id)"
+            var json = await YTWorker.shared.flatJSON(url, end: 60)
+            if json == nil { json = try? await run(["--flat-playlist", "-J", "--no-warnings", "--playlist-end", "60", url]) }
+            let tracks = parseEntries(json ?? "").filter { ($0.duration ?? 0) >= 60 && ($0.duration ?? 0) <= 600 }
+            if tracks.count >= 5 { return tracks }
+        }
+        return []
+    }
+
     static func parseEntries(_ json: String) -> [Track] {
         guard let data = json.data(using: .utf8),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -207,21 +248,60 @@ enum YTDLP {
 
     /// Topic 음원의 레이블(℗ 줄)과 앨범 이름
     static func releaseInfo(id: String) async -> (label: String?, album: String?) {
+        if let root = await InnerTube.player(videoID: id),
+           let desc = (root["videoDetails"] as? [String: Any])?["shortDescription"] as? String {
+            return (releaseLabel(desc), nil)
+        }
         guard let out = try? await run([
             "--skip-download", "--no-warnings", "--ignore-no-formats-error",
             "--extractor-args", "youtube:player_skip=js",
             "--print", "%(.{album,description})j", id,
         ]), let data = out.data(using: .utf8),
            let d = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return (nil, nil) }
-        var label: String?
-        if let desc = d["description"] as? String {
-            for line in desc.components(separatedBy: .newlines) where line.hasPrefix("℗") {
-                label = line.dropFirst().trimmingCharacters(in: .whitespaces)
-                    .replacingOccurrences(of: #"^\d{4}\s+"#, with: "", options: .regularExpression)
-                break
-            }
+        return ((d["description"] as? String).flatMap(releaseLabel), d["album"] as? String)
+    }
+
+    private static func releaseLabel(_ desc: String) -> String? {
+        for line in desc.components(separatedBy: .newlines) where line.hasPrefix("℗") {
+            return line.dropFirst().trimmingCharacters(in: .whitespaces)
+                .replacingOccurrences(of: #"^\d{4}\s+"#, with: "", options: .regularExpression)
         }
-        return (label, d["album"] as? String)
+        return nil
+    }
+
+    /// 유튜브 내부 API 검색 (yt-dlp 를 띄우지 않아서 1초 안쪽)
+    static func innerSearch(_ q: String) async -> [Track] {
+        let body: [String: Any] = [
+            "context": ["client": ["clientName": "WEB", "clientVersion": "2.20251201.01.00", "hl": ytHL, "gl": "KR"]],
+            "query": q,
+        ]
+        var req = URLRequest(url: URL(string: "https://www.youtube.com/youtubei/v1/search?prettyPrint=false")!, timeoutInterval: 6)
+        req.httpMethod = "POST"
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
+        guard let (d, _) = try? await URLSession.shared.data(for: req),
+              let root = try? JSONSerialization.jsonObject(with: d) else { return [] }
+        func text(_ o: Any?) -> String {
+            guard let o = o as? [String: Any] else { return "" }
+            if let s = o["simpleText"] as? String { return s }
+            return (o["runs"] as? [[String: Any]])?.compactMap { $0["text"] as? String }.joined() ?? ""
+        }
+        var out: [Track] = []
+        func walk(_ o: Any) {
+            if let dct = o as? [String: Any] {
+                if let v = dct["videoRenderer"] as? [String: Any], let id = v["videoId"] as? String {
+                    let len = text(v["lengthText"]).split(separator: ":").compactMap { Double($0) }
+                    guard !len.isEmpty else { return }   // 라이브 방송 제외
+                    let ch = text(v["ownerText"])
+                    out.append(Track(id: id, title: text(v["title"]), artist: ch, duration: len.reduce(0) { $0 * 60 + $1 }, channel: ch))
+                    return
+                }
+                dct.values.forEach(walk)
+            } else if let arr = o as? [Any] { arr.forEach(walk) }
+        }
+        walk(root)
+        return Array(out.prefix(10))
     }
 
     /// 레이블 이름에서 채널 매칭에 쓸 핵심 단어 ("DJMAX Entertainment" → ["djmax"])
@@ -269,6 +349,8 @@ enum YTDLP {
         await withTaskGroup(of: [Track].self) { group in
             for q in queries {
                 group.addTask {
+                    let found = await innerSearch(q)
+                    if !found.isEmpty { return found }
                     guard let json = try? await run(["--flat-playlist", "-J", "--no-warnings", "ytsearch10:\(q)"]) else { return [] }
                     return parseEntries(json)
                 }
@@ -361,7 +443,7 @@ enum YTDLP {
     // MARK: 영상 정보 (HLS 주소 · 화질 · 자막)
 
     static func videoInfo(id: String) async throws -> VideoInfo {
-        let json = try await run(["-J", "--skip-download", "--no-playlist", "--no-warnings", "https://www.youtube.com/watch?v=\(id)"])
+        let json = try await runAgeAware(["-J", "--skip-download", "--no-playlist", "--no-warnings", "https://www.youtube.com/watch?v=\(id)"])
         guard let data = json.data(using: .utf8),
               let d = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let formats = d["formats"] as? [[String: Any]] else {
@@ -455,14 +537,116 @@ enum YTDLP {
         return (rest[0], end)
     }
 
-    static func streamURL(for track: Track) async throws -> URL {
-        // 1) 유튜브 내부 API 직접 (1초 안팎) → 2) 계속 켜 둔 yt-dlp → 3) yt-dlp 새로 실행
-        if let u = await InnerTube.audioURL(videoID: track.id) { return u }
-        if let u = await YTWorker.shared.streamURL(track.watchURL) { return u }
-        let out = try await run(["-g", "-f", "bestaudio[ext=m4a]/bestaudio", "--no-playlist", "--no-warnings", track.watchURL])
+    /// 여러 작업 중 URL 을 먼저 낸 쪽을 바로 돌려준다 (진 쪽을 기다리지 않는다).
+    /// 모두 실패하면 ("none", nil), timeout 이 지나도 결과가 없으면 ("timeout", nil).
+    private final class FirstURL: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cont: CheckedContinuation<(String, URL?), Never>?
+        private var remaining: Int
+        init(_ c: CheckedContinuation<(String, URL?), Never>, count: Int) { cont = c; remaining = count }
+        private func resolve(_ v: (String, URL?)) { lock.lock(); let c = cont; cont = nil; lock.unlock(); c?.resume(returning: v) }
+        func report(_ name: String, _ u: URL?) {
+            lock.lock(); let alive = cont != nil
+            if alive, u == nil { remaining -= 1 }
+            let allFailed = alive && u == nil && remaining == 0
+            lock.unlock()
+            if u != nil { resolve((name, u)) } else if allFailed { resolve(("none", nil)) }
+        }
+        func timeout() { resolve(("timeout", nil)) }
+    }
+    private static func firstURL(_ jobs: [(String, @Sendable () async -> URL?)], timeout: Double?) async -> (String, URL?) {
+        await withCheckedContinuation { cont in
+            let box = FirstURL(cont, count: jobs.count)
+            for (name, job) in jobs { Task { box.report(name, await job()) } }
+            if let timeout { DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { box.timeout() } }
+        }
+    }
+
+    /// InnerTube 직접 주소가 재생 중에 계속 멈추면 켠다 → 이후엔 yt-dlp 주소만 쓴다 (앱을 다시 켜도 12시간 기억)
+    static var innerDirectBad: Bool {
+        get { Date().timeIntervalSince1970 - UserDefaults.standard.double(forKey: "innerDirectBadAt") < 12 * 3600 }
+        set { UserDefaults.standard.set(newValue ? Date().timeIntervalSince1970 : 0, forKey: "innerDirectBadAt") }
+    }
+
+    private static func directURL(_ watch: String) async -> URL? {
+        guard let out = try? await run(["-g", "-f", "bestaudio[ext=m4a]/bestaudio", "--no-playlist", "--no-warnings", watch]),
+              let line = out.split(separator: "\n").first else { return nil }
+        return URL(string: String(line))
+    }
+
+    /// 연령 제한 영상만: 앱에 연결해 둔 내 유튜브 계정의 로그인 정보로 한 번 더 받는다
+    static func runAgeAware(_ args: [String]) async throws -> String {
+        do { return try await run(args) }
+        catch {
+            guard error.localizedDescription.contains("confirm your age") else { throw error }
+            let jar = await MainActor.run { YouTubeAccount.cookieFile }
+            // yt-dlp 가 쿠키 파일을 다시 쓰므로 복사본을 넘긴다
+            let copy = FileManager.default.temporaryDirectory.appendingPathComponent("mg-c-\(UUID().uuidString).txt")
+            guard let data = try? Data(contentsOf: jar),
+                  FileManager.default.createFile(atPath: copy.path, contents: data, attributes: [.posixPermissions: 0o600])
+            else { throw YTError.failed("연령 제한 영상이에요. 유튜브 계정을 연결하면 재생할 수 있어요.") }
+            defer { try? FileManager.default.removeItem(at: copy) }
+            do { return try await run(["--cookies", copy.path] + args) }
+            catch { throw YTError.failed("연령 제한 영상이라 재생하지 못했어요. 연결한 계정에서 성인 확인이 됐는지 확인해 주세요.") }
+        }
+    }
+
+    static func streamURL(for track: Track, trace: TimingLog.Trace? = nil) async throws -> URL {
+        // 1순위: HLS 소리 (시작이 가장 빠르다). 4초 안에 못 받으면 아래 방법들로.
+        let h0 = CFAbsoluteTimeGetCurrent()
+        let hid = track.id
+        let hls = await firstURL([("hls", { await InnerTube.hlsAudio(videoID: hid) })], timeout: 4)
+        if let u = hls.1 { trace?.stage("hls", ok: true, since: h0); trace?.src = "hls"; return u }
+        trace?.stage("hls", ok: false, since: h0)
+        if innerDirectBad {
+            // 상주 yt-dlp 가 3초 안에 못 주면 새 프로세스도 같이 돌려 먼저 오는 쪽을 쓴다
+            let t = CFAbsoluteTimeGetCurrent()
+            let watch = track.watchURL
+            let worker = Task { await YTWorker.shared.streamURL(watch) }
+            var got = await firstURL([("worker", { await worker.value })], timeout: 3)
+            if got.1 == nil {
+                got = await firstURL([("worker", { await worker.value }), ("ytdlp", { await directURL(watch) })], timeout: nil)
+            }
+            if let u = got.1 { trace?.stage(got.0, ok: true, since: t); trace?.src = got.0; return u }
+            trace?.stage("worker+ytdlp", ok: false, since: t)
+            innerDirectBad = false   // yt-dlp 도 안 되면 직접 주소부터 다시
+        }
+        // 유튜브 내부 API 가 1.5초 안에 못 받으면 상주 yt-dlp 도 같이 시작해서 먼저 오는 쪽을 쓴다.
+        // 둘 다 안 되면 yt-dlp 를 새로 실행.
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let id = track.id, watch = track.watchURL
+        let innerTask = Task { await InnerTube.audioCandidates(videoID: id) }
+
+        // 1) 1.5초까지 InnerTube 만 기다린다
+        let first = await firstURL([("inner", { await innerTask.value.first })], timeout: 1.5)
+        if let u = first.1 { trace?.stage("inner", ok: true, since: t0); trace?.src = "inner"; return u }
+        if first.0 == "timeout" {
+            trace?.mark("inner slow (>1.5s) → worker 동시 시작")
+            // 2) 경주: InnerTube(계속 진행) vs 상주 yt-dlp (8초 타임아웃)
+            let tw = CFAbsoluteTimeGetCurrent()
+            let w = await firstURL([("inner", { await innerTask.value.first }),
+                                    ("worker", { await YTWorker.shared.streamURL(watch) })], timeout: nil)
+            if let u = w.1 {
+                trace?.stage(w.0, ok: true, since: w.0 == "inner" ? t0 : tw); trace?.src = w.0
+                return u
+            }
+            trace?.stage("inner+worker", ok: false, since: t0)
+        } else {
+            trace?.stage("inner", ok: false, since: t0)
+            let tw = CFAbsoluteTimeGetCurrent()
+            if let u = await YTWorker.shared.streamURL(watch) {
+                trace?.stage("worker", ok: true, since: tw); trace?.src = "worker"; return u
+            }
+            trace?.stage("worker", ok: false, since: tw)
+        }
+        // 3) 새 yt-dlp 프로세스
+        let t3 = CFAbsoluteTimeGetCurrent()
+        let out = try await runAgeAware(["-g", "-f", "bestaudio[ext=m4a]/bestaudio", "--no-playlist", "--no-warnings", track.watchURL])
         guard let line = out.split(separator: "\n").first, let url = URL(string: String(line)) else {
+            trace?.stage("ytdlp", ok: false, since: t3)
             throw YTError.failed("재생 주소를 찾지 못했어요.")
         }
+        trace?.stage("ytdlp", ok: true, since: t3); trace?.src = "ytdlp"
         return url
     }
 

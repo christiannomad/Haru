@@ -21,7 +21,7 @@ final class IslandController: NSObject {
     func setup(player: Player, library: Library) {
         guard statusItem == nil else { return }
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        item.button?.image = NSImage(systemSymbolName: "music.note", accessibilityDescription: "MusicGlass")
+        item.button?.image = NSImage(systemSymbolName: "music.note", accessibilityDescription: "Haru")
         item.button?.target = self
         item.button?.action = #selector(toggle)
         statusItem = item

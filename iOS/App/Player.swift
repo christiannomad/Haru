@@ -28,6 +28,10 @@ final class Player {
     var current: Track? { queue.indices.contains(index) ? queue[index] : nil }
 
     @ObservationIgnored let av = AVPlayer()
+    /// 유튜브가 거절해서 웹 플레이어로 트는 중
+    @ObservationIgnored private var web: WebPlayer?
+    @ObservationIgnored private var usingWeb = false
+    private var isPaused: Bool { usingWeb ? !isPlaying : av.timeControlStatus == .paused }
     @ObservationIgnored private var loadToken = 0
     @ObservationIgnored private var urlCache: [String: (URL, Date)] = [:]
     @ObservationIgnored private var resumeTime: Double?
@@ -36,6 +40,7 @@ final class Player {
 
     /// 화면용 정밀 시각 (관찰 안 함 — 가사 빛 효과가 매 프레임 읽는다)
     var preciseTime: Double {
+        if usingWeb { return currentTime }
         let t = av.currentTime().seconds
         return t.isFinite ? t : currentTime
     }
@@ -48,7 +53,7 @@ final class Player {
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
         av.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { [weak self] t in
             MainActor.assumeIsolated {
-                guard let self, self.loadedID != nil else { return }
+                guard let self, self.loadedID != nil, !self.usingWeb else { return }
                 self.currentTime = t.seconds.isFinite ? t.seconds : 0
                 if let d = self.av.currentItem?.duration.seconds, d.isFinite, d > 0 { self.duration = d }
                 self.isPlaying = self.av.timeControlStatus != .paused
@@ -60,6 +65,12 @@ final class Player {
                 guard let self, (n.object as? AVPlayerItem) === self.av.currentItem else { return }
                 self.next(auto: true)
             }
+        }
+        NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] n in
+            MainActor.assumeIsolated { self?.handleInterruption(n) }
+        }
+        NotificationCenter.default.addObserver(forName: InnerTube.networkChanged, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.reconnect() }
         }
         NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.saveSession() }
@@ -145,20 +156,37 @@ final class Player {
     }
     func jump(to i: Int) { guard queue.indices.contains(i) else { return }; index = i; resumeTime = nil; load() }
 
+    /// VPN·와이파이가 바뀌면 받아 둔 재생 주소는 못 쓴다 → 새로 받아 보던 곳부터
+    private func reconnect() {
+        urlCache = [:]
+        if usingWeb { return }
+        if isLoading { load(); return }
+        guard loadedID != nil, let u = (av.currentItem?.asset as? AVURLAsset)?.url, !u.isFileURL else { return }
+        resumeTime = preciseTime
+        if isPlaying, WatchState.shared.item == nil { load() }
+        else { av.replaceCurrentItem(with: nil); loadedID = nil }
+    }
+
     func togglePlay() {
-        if loadedID == nil, current != nil { load(); return }
-        if av.timeControlStatus == .paused {
+        if av.currentItem?.status == .failed, current != nil { urlCache = [:]; resumeTime = currentTime; load(); return }
+        // 불러오는 중에 또 누르면 처음부터 다시 받던 문제: 받는 중이면 그대로 기다린다
+        if loadedID == nil, current != nil { if !isLoading { load() }; return }
+        if isPaused {
             if WatchState.shared.item != nil { WatchState.shared.close() }
-            av.play(); isPlaying = true
-        } else { av.pause(); isPlaying = false; saveSession() }
+            if usingWeb { web?.play() } else { av.play() }
+            isPlaying = true
+        } else {
+            if usingWeb { web?.pause() } else { av.pause() }
+            isPlaying = false; saveSession()
+        }
         updateNowPlaying()
     }
     func next(auto: Bool = false) {
         guard !queue.isEmpty else { return }
-        if auto, repeatMode == 2 { seek(0); av.play(); return }
+        if auto, repeatMode == 2 { seek(0); if usingWeb { web?.play() } else { av.play() }; return }
         if index + 1 < queue.count { index += 1 }
         else if !auto || repeatMode == 1 { index = 0 }
-        else { av.pause(); isPlaying = false; seek(0); return }
+        else { av.pause(); web?.pause(); isPlaying = false; seek(0); return }
         resumeTime = nil
         load()
     }
@@ -171,6 +199,7 @@ final class Player {
     func seek(_ t: Double) {
         currentTime = t
         if loadedID == nil { resumeTime = t; return }
+        if usingWeb { web?.seek(t); updateNowPlaying(); return }
         av.seek(to: CMTime(seconds: t, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
         updateNowPlaying()
     }
@@ -184,6 +213,7 @@ final class Player {
         let token = loadToken
         av.pause()
         av.replaceCurrentItem(with: nil)
+        stopWeb()
         loadedID = nil
         isLoading = true; error = nil
         currentTime = resumeTime ?? 0
@@ -195,6 +225,7 @@ final class Player {
             if let local = Downloads.shared.localURL(t.id, .audio) {
                 fetchLyrics()
                 try? AVAudioSession.sharedInstance().setActive(true)
+                av.automaticallyWaitsToMinimizeStalling = false
                 av.replaceCurrentItem(with: AVPlayerItem(url: local))
                 loadedID = t.id
                 if let r = resumeTime, r > 1 { await av.seek(to: CMTime(seconds: r, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) }
@@ -202,7 +233,7 @@ final class Player {
                 guard token == loadToken else { return }
                 av.play()
                 isPlaying = true; isLoading = false
-                Store.shared.didPlay(queue[index]); updateNowPlaying(); saveSession(); prefetchNext()
+                Store.shared.didPlay(queue[index]); updateNowPlaying(); saveSession(); prefetchNext(); extendQueueIfNeeded()
                 return
             }
             guard var real = await Store.shared.resolve(t) else { return fail(token, L("이 곡의 음원을 찾지 못했어요", "Couldn't find audio for this song")) }
@@ -219,11 +250,20 @@ final class Player {
             fetchLyrics()
             var url = Downloads.shared.localURL(real.id, .audio)
             if url == nil { url = await streamURL(real.id) }
-            guard let url else { return fail(token, L("재생할 수 없는 곡이에요", "This song can't be played")) }
             guard token == loadToken else { return }
+            guard let url else {
+                // 로그인돼 있으면 내 계정의 웹 플레이어로. InnerTube.refused 는 다음 곡 미리 받기가 동시에 덮어써서 믿지 않는다
+                let why = InnerTube.lastReason
+                if await YTAccount.hasSession() { if token == loadToken { startWeb(real.id, token: token) }; return }
+                return fail(token, L("재생할 수 없는 곡이에요", "This song can't be played") + (why.map { " (\($0))" } ?? "")
+                            + L("\n보관함 › 유튜브 계정에서 로그아웃 후 다시 로그인해 주세요", "\nSign out and in again under Library › YouTube Account"))
+            }
             try? AVAudioSession.sharedInstance().setActive(true)
             let item = AVPlayerItem(url: url)
+            // 스트리밍(HLS)은 기다렸다 시작해야 한다 (안 기다리면 0초에 멈춘다)
+            av.automaticallyWaitsToMinimizeStalling = !url.isFileURL
             av.replaceCurrentItem(with: item)
+            if !url.isFileURL { guardStream(item, id: real.id, token: token) }
             loadedID = real.id
             if let r = resumeTime, r > 1 {
                 await av.seek(to: CMTime(seconds: r, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
@@ -236,8 +276,83 @@ final class Player {
             updateNowPlaying()
             saveSession()
             prefetchNext()
+            extendQueueIfNeeded()
         }
     }
+
+    /// 마지막 곡을 틀면 비슷한 곡을 미리 이어 붙인다 (반복이 꺼져 있을 때). 미리 붙여서 화면이 꺼져 있어도 끊기지 않는다.
+    private func extendQueueIfNeeded() {
+        guard repeatMode == 0, !extending, index == queue.count - 1, let last = queue.last, last.id.count == 11 else { return }
+        extending = true
+        Task {
+            let similar = await InnerTube.similarTracks(videoID: last.id)
+            extending = false
+            // 그 사이에 다른 목록을 틀었으면 붙이지 않는다
+            guard queue.last?.id == last.id else { return }
+            let have = Set(queue.map(\.id))
+            let more = similar.filter { !have.contains($0.id) }
+            guard !more.isEmpty else { return }
+            queue.append(contentsOf: more)
+            original?.append(contentsOf: more)
+            saveSession(); prefetchNext()
+        }
+    }
+    @ObservationIgnored private var extending = false
+    /// 전화·알람 때문에 멈췄는지 (끝나면 이어서)
+    @ObservationIgnored private var interruptedWhilePlaying = false
+
+    private func handleInterruption(_ n: Notification) {
+        guard let raw = n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+        if type == .began {
+            interruptedWhilePlaying = isPlaying && WatchState.shared.item == nil
+            if interruptedWhilePlaying { isPlaying = false; saveSession(); updateNowPlaying() }
+        } else {
+            let options = AVAudioSession.InterruptionOptions(rawValue: n.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0)
+            guard interruptedWhilePlaying, options.contains(.shouldResume), current != nil else { return }
+            interruptedWhilePlaying = false
+            try? AVAudioSession.sharedInstance().setActive(true)
+            if usingWeb { web?.play() } else { av.play() }
+            isPlaying = true
+            updateNowPlaying()
+        }
+    }
+
+    /// 유튜브 웹 플레이어(내 로그인)로 틀기
+    private func startWeb(_ id: String, token: Int) {
+        let w = web ?? WebPlayer()
+        web = w; usingWeb = true
+        av.replaceCurrentItem(with: nil)
+        try? AVAudioSession.sharedInstance().setActive(true)
+        let from = resumeTime ?? 0
+        resumeTime = nil
+        var began = false, ended = false
+        w.onState = { [weak self] s in
+            guard let self, token == loadToken, !ended else { return }
+            if !began {
+                guard s.started else { return }
+                began = true; loadedID = id; isLoading = false; isPlaying = true
+                Store.shared.didPlay(queue[index]); updateNowPlaying(); saveSession(); extendQueueIfNeeded()
+            }
+            if !s.ad {
+                currentTime = s.time
+                if s.duration > 0 { duration = s.duration }
+            }
+            if isPlaying == s.paused { isPlaying = !s.paused; updateNowPlaying() }
+            if Date().timeIntervalSince(lastSave) > 5 { saveSession() }
+            if s.ended { ended = true; next(auto: true) }
+        }
+        w.attachHidden()
+        w.load(id, at: from)
+        Task {
+            try? await Task.sleep(for: .seconds(30))
+            guard token == loadToken, !began else { return }
+            stopWeb()
+            fail(token, L("재생할 수 없는 곡이에요", "This song can't be played"))
+        }
+    }
+
+    private func stopWeb() { usingWeb = false; web?.stop() }
 
     private func fail(_ token: Int, _ msg: String) {
         guard token == loadToken else { return }
@@ -248,9 +363,38 @@ final class Player {
 
     private func streamURL(_ id: String) async -> URL? {
         if let (u, d) = urlCache[id], Date().timeIntervalSince(d) < 3 * 3600 { return u }
-        guard let u = await InnerTube.audioURL(videoID: id) else { return nil }
+        // HLS 소리가 훨씬 빨리 시작한다 (길이도 정확). 없거나 4초 넘게 걸리면 m4a 직접 주소.
+        var got = await withTimeout(4, { await InnerTube.hlsAudio(videoID: id) }) ?? nil
+        if got == nil { got = await InnerTube.audioURL(videoID: id) }
+        guard let u = got else { return nil }
         urlCache[id] = (u, Date())
         return u
+    }
+
+    /// 8초 안에 준비가 안 되거나 실패하면 다른 주소(m4a)로, 그것도 안 되면 주소를 새로 받아 튼다
+    private func guardStream(_ item: AVPlayerItem, id: String, token: Int, tries: Int = 0) {
+        Task {
+            let began = Date()
+            while item.status != .readyToPlay, item.status != .failed, Date().timeIntervalSince(began) < 8 {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard token == loadToken, av.currentItem === item else { return }
+            }
+            guard item.status != .readyToPlay, token == loadToken, av.currentItem === item, tries < 2 else { return }
+            var alt = tries == 0 ? InnerTube.alternateAudio(videoID: id, excluding: (item.asset as? AVURLAsset)?.url) : nil
+            if alt == nil { urlCache[id] = nil; alt = await streamURL(id) }
+            guard token == loadToken, av.currentItem === item else { return }
+            guard let alt else {
+                if await YTAccount.hasSession() { if token == loadToken { startWeb(id, token: token) }; return }
+                return fail(token, L("재생할 수 없는 곡이에요", "This song can't be played"))
+            }
+            urlCache[id] = (alt, Date())
+            let at = av.currentTime()
+            let next = AVPlayerItem(url: alt)
+            av.replaceCurrentItem(with: next)
+            if at.seconds.isFinite, at.seconds > 0.5 { await av.seek(to: at) }
+            if isPlaying { av.play() }
+            guardStream(next, id: id, token: token, tries: tries + 1)
+        }
     }
 
     private func prefetchNext() {
@@ -294,8 +438,8 @@ final class Player {
     private func setupRemote() {
         let c = MPRemoteCommandCenter.shared()
         defer { VideoRemote.install() }
-        c.playCommand.addTarget { [weak self] _ in MainActor.assumeIsolated { if VideoRemote.handle(.play) { return }; if self?.av.timeControlStatus == .paused { self?.togglePlay() } }; return .success }
-        c.pauseCommand.addTarget { [weak self] _ in MainActor.assumeIsolated { if VideoRemote.handle(.pause) { return }; if self?.av.timeControlStatus != .paused { self?.togglePlay() } }; return .success }
+        c.playCommand.addTarget { [weak self] _ in MainActor.assumeIsolated { if VideoRemote.handle(.play) { return }; if self?.isPaused == true { self?.togglePlay() } }; return .success }
+        c.pauseCommand.addTarget { [weak self] _ in MainActor.assumeIsolated { if VideoRemote.handle(.pause) { return }; if self?.isPaused == false { self?.togglePlay() } }; return .success }
         c.togglePlayPauseCommand.addTarget { [weak self] _ in MainActor.assumeIsolated { if VideoRemote.handle(.toggle) { return }; self?.togglePlay() }; return .success }
         c.nextTrackCommand.addTarget { [weak self] _ in MainActor.assumeIsolated { self?.next() }; return .success }
         c.previousTrackCommand.addTarget { [weak self] _ in MainActor.assumeIsolated { self?.previous() }; return .success }
@@ -326,8 +470,14 @@ final class Player {
         artworkID = t.id; artwork = nil
         let url = Store.shared.artURL(t, large: true)
         Task.detached {
-            guard let (d, _) = try? await URLSession.shared.data(from: url), let img = UIImage(data: d) else { return }
-            let aw = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
+            guard let (d, _) = try? await URLSession.shared.data(from: url), var img = UIImage(data: d) else { return }
+            // 잠금 화면에도 검은 띠 없이 가운데 정사각형만
+            if url.lastPathComponent == "hqdefault.jpg", let cg = img.cgImage {
+                let side = cg.height * 3 / 4
+                if let c = cg.cropping(to: CGRect(x: (cg.width - side) / 2, y: (cg.height - side) / 2, width: side, height: side)) { img = UIImage(cgImage: c) }
+            }
+            let square = img
+            let aw = MPMediaItemArtwork(boundsSize: square.size) { _ in square }
             await MainActor.run {
                 guard self.artworkID == t.id else { return }
                 self.artwork = aw

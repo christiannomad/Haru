@@ -199,7 +199,7 @@ out.save(ignore_discard=True, ignore_expires=True)
             let low = msg.lowercased()
             let b = browserName
             if browser == "safari", low.contains("operation not permitted") || low.contains("permission") {
-                self.error = "Safari 로그인 정보를 읽으려면 권한이 필요해요. 시스템 설정 › 개인정보 보호 및 보안 › 전체 디스크 접근 권한에서 MusicGlass 를 켠 뒤, 앱을 다시 열고 새로고침을 눌러 주세요."
+                self.error = "Safari 로그인 정보를 읽으려면 권한이 필요해요. 시스템 설정 › 개인정보 보호 및 보안 › 전체 디스크 접근 권한에서 Haru 를 켠 뒤, 앱을 다시 열고 새로고침을 눌러 주세요."
             } else if fromBrowser, low.contains("keyring") || low.contains("keychain") || low.contains("safe storage") || low.contains("decrypt") {
                 self.error = "\(b) 로그인 정보를 읽지 못했어요. 키체인 창이 뜨면 ‘항상 허용’을 눌러 주세요. 그다음 새로고침을 누르면 돼요."
             } else if fromBrowser, low.contains("sign in required") {
@@ -259,6 +259,38 @@ out.save(ignore_discard=True, ignore_expires=True)
     private func save() {
         let c = Cache(recommended: recommended, history: history, liked: liked, playlists: playlists, lastFetch: lastFetch)
         if let d = try? JSONEncoder().encode(c) { try? d.write(to: cacheFile, options: .atomic) }
+    }
+
+    // MARK: 시청 기록 (아이폰·아이패드와 같이 본다)
+
+    /// 로그인 쿠키 (cookies.txt 에서)
+    private var cookieValues: [String: String] {
+        guard let raw = try? String(contentsOf: Self.cookieFile, encoding: .utf8) else { return [:] }
+        var cookies: [String: String] = [:]
+        for line in raw.split(separator: "\n") {
+            var l = String(line)
+            if l.hasPrefix("#HttpOnly_") { l.removeFirst(10) } else if l.hasPrefix("#") { continue }
+            let f = l.components(separatedBy: "\t")
+            guard f.count >= 7, f[0].contains("youtube.com") || f[0].contains("google.com") else { continue }
+            cookies[f[5]] = f[6]
+        }
+        return cookies
+    }
+
+    /// 본 영상을 내 계정 시청 기록에 남기기
+    func markWatched(_ t: Track) async {
+        guard connected else { return }
+        history.removeAll { $0.id == t.id }
+        history.insert(t, at: 0)
+        await InnerTube.markWatched(videoID: t.id, cookies: cookieValues)
+    }
+
+    /// 시청 기록만 새로 받기
+    func refreshHistory() async {
+        guard connected, !loading else { return }
+        loading = true
+        defer { loading = false }
+        if let h = try? await fetch(":ythistory", limit: 100), !h.isEmpty { history = h; save() }
     }
 
     // MARK: 좋아요 → 내 유튜브 계정에 반영

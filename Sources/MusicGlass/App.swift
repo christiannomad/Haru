@@ -13,6 +13,7 @@ struct MusicGlassApp: App {
         let p = _player.wrappedValue
         FirstMouse.enableRepeatedly()
         AppActivation.observe()
+        DispatchQueue.main.async { ClickGuard.install() }
         // 메뉴 막대 아이콘 → 다이내믹 아일랜드 미니 플레이어
         DispatchQueue.main.async {
             IslandController.shared.setup(player: p, library: lib)
@@ -23,13 +24,13 @@ struct MusicGlassApp: App {
     }
 
     var body: some Scene {
-        WindowGroup("MusicGlass") {
+        WindowGroup("Haru") {
             ContentView()
                 .environment(player)
                 .environment(library)
                 .frame(minWidth: 900, minHeight: 580)
         }
-        .windowToolbarStyle(.unified)
+        .windowStyle(.hiddenTitleBar)   // 제목줄 띠 없이 창 버튼만
         .commands {
             CommandMenu("재생") {
                 Button(player.isPlaying ? "일시정지" : "재생") { player.togglePlay() }

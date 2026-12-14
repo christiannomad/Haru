@@ -21,3 +21,5 @@ spotify_token.json
 .DS_Store
 .swiftpm/
 xcuserdata/
+Haru.app/
+Haru.dmg

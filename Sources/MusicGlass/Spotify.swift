@@ -83,7 +83,8 @@ final class SpotifyAccount {
             userName = c.userName; playlists = c.playlists; liked = c.liked; lastFetch = c.lastFetch
         }
         if let d = try? Data(contentsOf: matchFile), let m = try? JSONDecoder().decode([String: Track].self, from: d) {
-            matches = m
+            let fix = AppPaths.matchFixes
+            matches = m.mapValues { fix[$0.id] ?? $0 }
         }
     }
 
@@ -547,10 +548,10 @@ final class CallbackServer: @unchecked Sendable {
             for i in comps.queryItems ?? [] { q[i.name] = i.value ?? "" }
             let ok = q["code"] != nil
             let body = """
-            <!doctype html><html lang="ko"><meta charset="utf-8"><title>MusicGlass</title>
+            <!doctype html><html lang="ko"><meta charset="utf-8"><title>Haru</title>
             <body style="font-family:-apple-system;background:#111;color:#eee;display:flex;align-items:center;justify-content:center;height:100vh;margin:0">
             <div style="text-align:center"><h2>\(ok ? "스포티파이 연결 완료" : "연결하지 못했어요")</h2>
-            <p>이 탭은 닫고 MusicGlass로 돌아가세요.</p></div></body></html>
+            <p>이 탭은 닫고 Haru로 돌아가세요.</p></div></body></html>
             """
             let bytes = Data(body.utf8)
             let head = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(bytes.count)\r\nConnection: close\r\n\r\n"

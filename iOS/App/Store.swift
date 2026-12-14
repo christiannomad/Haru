@@ -18,6 +18,7 @@ final class Store {
         videoRecent.insert(t, at: 0)
         if videoRecent.count > 200 { videoRecent.removeLast(videoRecent.count - 200) }
         saveLibrary()
+        Task { await YTAccount.markWatched(t.id) }
     }
 
     // 스포티파이 (옮겨 온 것)
@@ -39,6 +40,9 @@ final class Store {
     @ObservationIgnored var matches: [String: Track] = [:]        // 스포티파이 id → 유튜브 음원
     @ObservationIgnored var swaps: [String: Track] = [:]          // 뮤비 id → 공식 음원
     @ObservationIgnored var art: [String: String] = [:]           // 유튜브 id → 앨범 아트
+    /// 앨범아트를 새로 찾을 때마다 올려서 화면이 다시 그려지게 한다
+    var artFound = 0
+    @ObservationIgnored private var artAsked = Set<String>()
     @ObservationIgnored private var spImage: [String: String] = [:]
     @ObservationIgnored private var reverse: [String: String] = [:]
 
@@ -81,7 +85,7 @@ final class Store {
 
     /// 맥에서 새로 받은 스포티파이 좋아요 목록으로 한 번 갈아끼우기
     private func refreshBundledSpotify() {
-        guard !UserDefaults.standard.bool(forKey: "spotifySnapshot2"),
+        guard !UserDefaults.standard.bool(forKey: "removedMacData"), !UserDefaults.standard.bool(forKey: "spotifySnapshot2"),
               let src = Bundle.main.url(forResource: "Data", withExtension: nil)?.appendingPathComponent("spotify.json"),
               (try? Data(contentsOf: src)) != nil else { return }
         let dst = url("spotify.json")
@@ -93,25 +97,55 @@ final class Store {
     var spotifyRefreshing = false
     var spotifyStatus: String?
 
+    /// 이 기기에서 로그인해 둔 토큰이 있는지 (없으면 새로고침 대신 로그인 버튼)
+    var spotifyLoggedIn = false
+
+    private struct SpotifyAuth: Codable { var client: String; var refresh: String }
+
+    /// 로그인 화면에서 받은 코드를 이 기기의 토큰으로 바꾸고 바로 목록을 받는다
+    func finishSpotifyLogin(code: String, verifier: String) async {
+        guard let client = SpotifyLogin.clientID else { return }
+        var form = URLComponents()
+        form.queryItems = [.init(name: "grant_type", value: "authorization_code"), .init(name: "code", value: code),
+                           .init(name: "redirect_uri", value: SpotifyLogin.redirectURI),
+                           .init(name: "client_id", value: client), .init(name: "code_verifier", value: verifier)]
+        var req = URLRequest(url: URL(string: "https://accounts.spotify.com/api/token")!)
+        req.httpMethod = "POST"
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        req.httpBody = form.percentEncodedQuery?.data(using: .utf8)
+        guard let (d, _) = try? await URLSession.shared.data(for: req),
+              let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+              let refresh = obj["refresh_token"] as? String,
+              let data = try? JSONEncoder().encode(SpotifyAuth(client: client, refresh: refresh)),
+              (try? data.write(to: url("spotify_auth.json"), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])) != nil
+        else { spotifyStatus = L("로그인하지 못했어요. 다시 시도해 주세요", "Login failed, try again"); return }
+        spotifyLoggedIn = true
+        await refreshSpotify()
+    }
+
     /// 스포티파이에서 좋아요 목록 다시 받기 (앱 데이터 폴더의 spotify_auth.json 필요)
     func refreshSpotify() async {
         guard !spotifyRefreshing else { return }
         spotifyRefreshing = true; defer { spotifyRefreshing = false }
         do {
-            struct Auth: Codable { var client: String; var refresh: String }
+            typealias Auth = SpotifyAuth
             let authURL = url("spotify_auth.json")
             var auth: Auth
             if let d = try? Data(contentsOf: authURL), let a = try? JSONDecoder().decode(Auth.self, from: d) { auth = a }
             else if let b = Bundle.main.url(forResource: "Data", withExtension: nil)?.appendingPathComponent("spotify_auth.json"),
                     let d = try? Data(contentsOf: b), let a = try? JSONDecoder().decode(Auth.self, from: d) { auth = a }
-            else { spotifyStatus = L("스포티파이 로그인 정보가 앱에 없어요", "No Spotify login in the app"); return }
+            else { spotifyLoggedIn = false; spotifyStatus = L("새로고침하려면 로그인해 주세요", "Log in to refresh"); return }
+            spotifyLoggedIn = true
             var req = URLRequest(url: URL(string: "https://accounts.spotify.com/api/token")!)
             req.httpMethod = "POST"
             req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
             req.httpBody = "grant_type=refresh_token&refresh_token=\(auth.refresh)&client_id=\(auth.client)".data(using: .utf8)
             let (d, _) = try await URLSession.shared.data(for: req)
             let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] ?? [:]
-            guard let access = obj["access_token"] as? String else { spotifyStatus = L("로그인이 만료됐어요", "Login expired"); return }
+            guard let access = obj["access_token"] as? String else {
+                if obj["error"] as? String == "invalid_grant" { try? FileManager.default.removeItem(at: authURL); spotifyLoggedIn = false }
+                spotifyStatus = L("로그인이 만료됐어요", "Login expired"); return
+            }
             if let r = obj["refresh_token"] as? String { auth.refresh = r; try? JSONEncoder().encode(auth).write(to: authURL, options: .atomic) }
             var out: [SPTrack] = []
             var next: String? = "https://api.spotify.com/v1/me/tracks?limit=50"
@@ -169,7 +203,23 @@ final class Store {
             for p in e.youtube { ytPlaylistTracks[p.playlist.id] = p.tracks }
         }
         matches = decode([String: Track].self, "spotify_matches.json") ?? [:]
+        // 음원을 못 찾아 뮤비로 잡아 둔 것은 한 번 지워서 다시 찾는다 (맥에서 옮겨 온 것은 그대로)
+        if !UserDefaults.standard.bool(forKey: "rematchedMV1") {
+            let bundled = Bundle.main.url(forResource: "Data", withExtension: nil)
+                .flatMap { try? Data(contentsOf: $0.appendingPathComponent("spotify_matches.json")) }
+                .flatMap { try? JSONDecoder().decode([String: Track].self, from: $0) } ?? [:]
+            matches = matches.filter { $0.value.isArtTrack || bundled[$0.key]?.id == $0.value.id }
+            UserDefaults.standard.set(true, forKey: "rematchedMV1")
+        }
         swaps = decode([String: Track].self, "official_swaps.json") ?? [:]
+        // 무대·라이브 영상이 음원으로 잘못 잡힌 곡 바로잡기 (영상 id → 앨범 음원)
+        if let u = Bundle.main.url(forResource: "Data", withExtension: nil)?.appendingPathComponent("match_fixes.json"),
+           let d = try? Data(contentsOf: u), let fix = try? JSONDecoder().decode([String: Track].self, from: d) {
+            matches = matches.mapValues { fix[$0.id] ?? $0 }
+            swaps = swaps.mapValues { fix[$0.id] ?? $0 }
+            recent = recent.map { fix[$0.id] ?? $0 }
+            favorites = favorites.map { fix[$0.id] ?? $0 }
+        }
         art = decode([String: String].self, "albumart3.json") ?? [:]
         // 한 번만: 일본어 버전으로 잘못 맞춰진 곡 (Pinball, Next Level) 지우기 → 다음에 틀 때 다시 찾는다
         if !UserDefaults.standard.bool(forKey: "fixJapaneseMatches1") {
@@ -190,6 +240,61 @@ final class Store {
     }
 
     func spotifyID(forYouTube id: String) -> String? { reverse[id] }
+
+    // MARK: 유튜브 계정 (앱에서 로그인)
+
+    var ytSyncing = false
+    var ytStatus: String?
+    var hasMacData: Bool { !UserDefaults.standard.bool(forKey: "removedMacData") && Bundle.main.url(forResource: "Data", withExtension: nil) != nil }
+
+    func syncYouTube() async {
+        guard YTAccount.loggedIn, !ytSyncing else { return }
+        ytSyncing = true; defer { ytSyncing = false }
+        ytStatus = L("가져오는 중이에요", "Syncing")
+        guard let s = await YTAccount.fetch() else {
+            ytStatus = L("못 가져왔어요. 로그아웃 후 다시 로그인해 보세요", "Sync failed. Sign out and in again"); return
+        }
+        guard YTAccount.loggedIn else { return }
+        ytRecommended = s.recommended; ytHistory = s.history; ytLiked = s.liked
+        ytPlaylists = s.playlists; ytPlaylistTracks = s.tracks; ytFresh = []
+        saveYouTube()
+        ytStatus = L("좋아요 \(s.liked.count)개, 재생목록 \(s.playlists.count)개 가져옴", "\(s.liked.count) likes, \(s.playlists.count) playlists synced")
+    }
+
+    func clearYouTube() {
+        ytRecommended = []; ytHistory = []; ytLiked = []; ytPlaylists = []; ytPlaylistTracks = [:]; ytFresh = []; ytStatus = nil
+        saveYouTube()
+    }
+
+    private func saveYouTube() {
+        let c = YTCache(recommended: ytRecommended, history: ytHistory, liked: ytLiked, playlists: ytPlaylists)
+        try? JSONEncoder().encode(c).write(to: url("youtube_account.json"), options: .atomic)
+        let e = Export(spotify: spotifyPlaylists.compactMap { p in spotifyPlaylistTracks[p.id].map { .init(playlist: p, tracks: $0) } },
+                       youtube: ytPlaylists.compactMap { p in ytPlaylistTracks[p.id].map { .init(playlist: p, tracks: $0) } })
+        try? JSONEncoder().encode(e).write(to: url("playlists_export.json"), options: .atomic)
+    }
+
+    /// 맥에서 담아 온 것만 지운다 (이 폰에서 직접 추가한 즐겨찾기·기록은 남긴다)
+    func removeMacData() {
+        let src = Bundle.main.url(forResource: "Data", withExtension: nil)
+        if let d = src.flatMap({ try? Data(contentsOf: $0.appendingPathComponent("library.json")) }),
+           let l = (try? JSONDecoder().decode(Lib.self, from: d)) ?? { let x = JSONDecoder(); x.dateDecodingStrategy = .secondsSince1970; return try? x.decode(Lib.self, from: d) }() {
+            let fav = Set(l.favorites.map(\.id)), rec = Set(l.recent.map(\.id)), sav = Set(l.saved.map(\.id)), vid = Set((l.videoRecent ?? []).map(\.id))
+            favorites.removeAll { fav.contains($0.id) }
+            recent.removeAll { rec.contains($0.id) }
+            saved.removeAll { sav.contains($0.id) }
+            videoRecent.removeAll { vid.contains($0.id) }
+            for (id, n) in l.plays ?? [:] { if let c = plays[id] { plays[id] = c > n ? c - n : nil } }
+        }
+        spotifyUser = nil; spotifyLiked = []; spotifyPlaylists = []; spotifyPlaylistTracks = [:]
+        matches = [:]; swaps = [:]; reverse = [:]; spImage = [:]
+        for n in ["spotify.json", "spotify_matches.json", "spotify_reverse.json", "official_swaps.json", "session.json", "spotify_auth.json"] {
+            try? FileManager.default.removeItem(at: url(n))
+        }
+        UserDefaults.standard.set(true, forKey: "removedMacData")
+        saveLibrary()
+        clearYouTube()
+    }
 
     // MARK: 저장
 
@@ -228,6 +333,13 @@ final class Store {
         if !r.isEmpty { ytFresh = r; ytFreshAt = Date() }
     }
 
+    /// 다른 기기에서 본 것까지 받아 오기
+    func refreshHistory() async {
+        guard YTAccount.loggedIn, let h = await YTAccount.history(), !h.isEmpty, YTAccount.loggedIn else { return }
+        ytHistory = h
+        saveYouTube()
+    }
+
     func recordVideo(_ t: Track) {
         ytHistory.removeAll { $0.id == t.id }
         ytHistory.insert(t, at: 0)
@@ -259,14 +371,17 @@ final class Store {
             saveMatches()
             return r
         }
-        if let s = swaps[t.id] { return s }
+        if let s = swaps[t.id] {
+            if YouTubeSearch.sameSong(title: t.title, artist: t.artist, duration: t.duration, s) { return s }
+            swaps[t.id] = nil; saveSwaps()   // 예전에 남의 노래로 잘못 바꿔 둔 것
+        }
         return t
     }
 
     /// 뮤비·무대 영상이면 공식 음원으로 바꿔 둔다 (다음부터 바로)
     func officialSwap(for t: Track) async -> Track? {
         guard !t.isArtTrack, swaps[t.id] == nil, (t.duration ?? 0) < 900 else { return nil }
-        guard let f = await YouTubeSearch.findOfficial(title: t.title, artist: t.artist, duration: nil), f.isArtTrack, f.id != t.id
+        guard let f = await YouTubeSearch.findOfficial(title: t.title, artist: t.artist, duration: t.duration), f.isArtTrack, f.id != t.id
         else { return nil }
         swaps[t.id] = f
         saveSwaps()
@@ -275,11 +390,29 @@ final class Store {
 
     // MARK: 아트워크
 
+    private func findArt(_ t: Track) {
+        guard !t.artist.isEmpty, artAsked.insert(t.id).inserted else { return }
+        Task {
+            // 스포티파이 좋아요에 같은 곡이 있으면 그 커버, 없으면 Apple Music 검색
+            let title = normalizeForMatch(Lyrics.cleanTitle(t.title)), who = normalizeForMatch(t.artist)
+            var found = spotifyLiked.first { s in
+                normalizeForMatch(s.name) == title && s.artists.contains { let a = normalizeForMatch($0); return !a.isEmpty && who.contains(a) }
+            }?.image
+            if found == nil { found = await AlbumArt.shared.url(for: t, size: 100)?.absoluteString }
+            guard let found else { return }
+            art[t.id] = found
+            artFound += 1
+        }
+    }
+
     func artURL(_ t: Track, large: Bool = false) -> URL {
         var s: String?
         if t.id.hasPrefix("sp:") { s = spImage[String(t.id.dropFirst(3))] }
         // 스포티파이에서 온 곡이면 스포티파이 앨범아트가 가장 정확하다 (애플 뮤직 검색은 동명곡을 잘못 잡기도 한다)
         else { s = reverse[t.id].flatMap { spImage[$0] } ?? (art[t.id].flatMap { $0.isEmpty ? nil : $0 }) }
+        _ = artFound
+        // 앨범아트를 모르는 곡은 한 번 찾아 본다 (못 찾으면 썸네일 그대로)
+        if s == nil, !t.id.hasPrefix("sp:") { findArt(t) }
         if var s {
             if s.contains("mzstatic.com") {
                 s = s.replacingOccurrences(of: #"/\d+x\d+bb"#, with: large ? "/1200x1200bb" : "/300x300bb", options: .regularExpression)

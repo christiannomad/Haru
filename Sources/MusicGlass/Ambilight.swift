@@ -43,7 +43,10 @@ final class AmbilightModel {
         guard w > 0 else { return }
         let s = 32 / w
         let small = ci.transformed(by: CGAffineTransform(scaleX: s, y: s))
-        image = ctx.createCGImage(small, from: small.extent)
+        // 흐림·채도는 여기서 작은 그림에 미리 먹인다 (화면 크기로 흐리면 매 프레임 CPU 를 다 썼다)
+        let soft = small.applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 1.3])
+            .applyingGaussianBlur(sigma: 3.5)
+        image = ctx.createCGImage(soft, from: small.extent.insetBy(dx: -8, dy: -8))
     }
 }
 
@@ -56,19 +59,36 @@ struct AmbilightGlow: View {
     var body: some View {
         ZStack {
             if on, let img = model.image {
-                Image(decorative: img, scale: 1)
-                    .resizable()
-                    .interpolation(.medium)
-                    .scaleEffect(1.7)
-                    .blur(radius: 130)
-                    .saturation(1.3)
+                GlowLayer(image: img)
+                    .scaleEffect(1.9)
                     .opacity(0.75)
-                    .animation(.easeInOut(duration: 0.7), value: model.image)
             }
         }
         .allowsHitTesting(false)
         .onAppear { if on { model.start(player) } }
         .onDisappear { model.stop() }
         .onChange(of: on) { _, v in if v { model.start(player) } else { model.stop(); model.image = nil } }
+    }
+}
+
+/// 아주 작은 그림을 GPU 레이어가 그대로 늘려 그리고, 바뀔 때만 부드럽게 겹쳐 넘긴다.
+private struct GlowLayer: NSViewRepresentable {
+    let image: CGImage
+
+    func makeNSView(context: Context) -> NSView {
+        let v = NSView()
+        v.wantsLayer = true
+        v.layer?.contentsGravity = .resize
+        v.layer?.magnificationFilter = .linear
+        v.layer?.contents = image
+        return v
+    }
+
+    func updateNSView(_ v: NSView, context: Context) {
+        let fade = CATransition()
+        fade.type = .fade
+        fade.duration = 0.3
+        v.layer?.add(fade, forKey: "contents")
+        v.layer?.contents = image
     }
 }

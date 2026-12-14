@@ -11,10 +11,11 @@ struct LibraryView: View {
                     row("music.note.list", L("재생목록", "Playlists")) { PlaylistsGrid() }
                     row("music.mic", L("아티스트", "Artists")) { ArtistsList() }
                     row("music.note", L("노래", "Songs")) { SongsList() }
-                    row("star", L("즐겨찾기", "Favorites")) { PlaylistView(title: L("즐겨찾기", "Favorites"), subtitle: "MusicGlass", cover: store.favorites.first.map { .track($0) } ?? .liked, tracks: store.favorites) }
+                    row("star", L("즐겨찾기", "Favorites")) { PlaylistView(title: L("즐겨찾기", "Favorites"), subtitle: "Haru", cover: store.favorites.first.map { .track($0) } ?? .liked, tracks: store.favorites) }
                     row("clock", L("최근 재생", "Recently Played")) { PlaylistView(title: L("최근 재생", "Recently Played"), cover: store.recent.first.map { .track($0) } ?? .liked, tracks: store.recent) }
                     row("arrow.down.circle", L("다운로드한 노래", "Downloaded Songs")) { PlaylistView(title: L("다운로드한 노래", "Downloaded Songs"), cover: Downloads.shared.songs.first.map { .track($0) } ?? .liked, tracks: Downloads.shared.songs) }
                     row("arrow.down.to.line", L("다운로드한 동영상", "Downloaded Videos")) { DownloadedVideosView() }
+                    row("person.crop.circle", L("유튜브 계정", "YouTube Account")) { YTAccountView() }
                     row("play.rectangle", L("유튜브 좋아요 표시한 동영상", "YouTube Liked Videos")) { PlaylistView(title: L("유튜브 좋아요", "YouTube Likes"), subtitle: L("유튜브", "YouTube"), cover: store.ytLiked.first.map { .track($0) } ?? .liked, tracks: store.ytLiked) }
                     row("clock.arrow.circlepath", L("유튜브 시청 기록", "YouTube History")) { PlaylistView(title: L("유튜브 시청 기록", "YouTube History"), subtitle: L("유튜브", "YouTube"), cover: store.ytHistory.first.map { .track($0) } ?? .liked, tracks: store.ytHistory) }
                 }

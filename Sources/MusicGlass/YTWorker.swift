@@ -151,7 +151,7 @@ for line in sys.stdin:
 
     /// 바로 재생할 음원 주소. nil 이면 예전 방식으로.
     func streamURL(_ watchURL: String) async -> URL? {
-        guard let r = await request(["op": "stream", "url": watchURL], timeout: 25),
+        guard let r = await request(["op": "stream", "url": watchURL], timeout: 8),
               let s = r["url"] as? String else { return nil }
         return URL(string: s)
     }
