@@ -2,7 +2,7 @@
 
 **🇺🇸 English** (you are here) · 👉 [한국어 설명 보기](README.ko.md)
 
-A personal music app that plays audio from YouTube, for Mac and iPhone. It's a test build made to share with friends.
+A personal music app that plays audio from YouTube, for Mac, iPhone and iPad. It's a test build made to share with friends.
 **Please use it for personal use only.** Downloading YouTube videos or audio isn't allowed by YouTube's Terms of Service.
 
 ## What it does
