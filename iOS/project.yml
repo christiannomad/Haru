@@ -15,11 +15,11 @@ targets:
     platform: iOS
     sources:
       - App
-      - path: ../Sources/MusicGlass/Models.swift
-      - path: ../Sources/MusicGlass/AlbumArt.swift
-      - path: ../Sources/MusicGlass/InnerTube.swift
-      - path: ../Sources/MusicGlass/Lyrics.swift
-      - path: ../Sources/MusicGlass/Translate.swift
+      - path: ../Sources/Haru/Models.swift
+      - path: ../Sources/Haru/AlbumArt.swift
+      - path: ../Sources/Haru/InnerTube.swift
+      - path: ../Sources/Haru/Lyrics.swift
+      - path: ../Sources/Haru/Translate.swift
       - path: Data
         type: folder
         buildPhase: resources

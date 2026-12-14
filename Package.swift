@@ -2,12 +2,12 @@
 import PackageDescription
 
 let package = Package(
-    name: "MusicGlass",
+    name: "Haru",
     platforms: [.macOS(.v26)],
     targets: [
         .executableTarget(
             name: "MusicGlass",
-            path: "Sources/MusicGlass",
+            path: "Sources/Haru",
             swiftSettings: [.swiftLanguageMode(.v5)]
         )
     ]

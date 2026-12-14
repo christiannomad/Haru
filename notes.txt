@@ -1,0 +1,11 @@
+## Haru v0.2 (formerly MusicGlass)
+- New name: Haru
+- iPad support, sign in to Spotify and YouTube inside the app
+- Better song matching and more synced lyrics, smoother lyric animation
+- Mac: bigger Shorts, Korean video titles, first click only focuses the window
+
+## 바뀐 점
+- 이름이 Haru로 바뀌었어요
+- 아이패드 지원, 앱 안에서 스포티파이·유튜브 로그인
+- 노래를 더 정확히 찾고, 싱크 가사가 더 많이 나오고, 가사 움직임이 부드러워졌어요
+- 맥: 쇼츠 크게 보기, 영상 제목 한국어, 다른 곳에 갔다 오면 두 번째 클릭부터 눌림
