@@ -97,7 +97,7 @@ struct ContentView: View {
         case "i":
             // 영상 전체 화면에서 i: 전체 화면을 풀고 바로 PIP 로 (뒤에 유튜브 목록이 보여서 다른 영상을 고를 수 있다)
             if player.videoFullscreen {
-                player.toggleVideoFullscreen()
+                player.toggleVideoFullscreen(keepWindow: true)   // 전체 화면 창은 끄지 않는다
                 showNowPlaying = false
                 pipDismissed = false
                 if selection != .youtube { selection = .youtube }

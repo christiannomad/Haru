@@ -37,7 +37,9 @@ final class Store {
     var ytPlaylists: [YTPlaylist] = []
     var ytPlaylistTracks: [String: [Track]] = [:]
 
-    @ObservationIgnored var matches: [String: Track] = [:]        // 스포티파이 id → 유튜브 음원
+    @ObservationIgnored var matches: [String: Track] = [:] {      // 스포티파이 id → 유튜브 음원
+        didSet { InnerTube.noHistory = Set(matches.values.map(\.id)) }   // 스포티파이로 들은 곡은 유튜브 시청 기록에 남기지 않는다
+    }
     @ObservationIgnored var swaps: [String: Track] = [:]          // 뮤비 id → 공식 음원
     @ObservationIgnored var art: [String: String] = [:]           // 유튜브 id → 앨범 아트
     /// 앨범아트를 새로 찾을 때마다 올려서 화면이 다시 그려지게 한다

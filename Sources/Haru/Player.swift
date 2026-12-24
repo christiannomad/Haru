@@ -36,7 +36,8 @@ final class Player {
     /// 창 전체 화면을 영상 때문에 켰는지. 원래 전체 화면이었으면 영상을 줄여도 창은 그대로 둔다
     @ObservationIgnored private var videoOpenedFullScreen = false
 
-    func toggleVideoFullscreen() {
+    /// keepWindow: 영상 화면만 끄고, 맥 전체 화면 창은 그대로 둔다 (i 로 PIP 로 넘어갈 때)
+    func toggleVideoFullscreen(keepWindow: Bool = false) {
         // 지금 쓰는 창을 쓴다. 맨 앞 창을 고르면 PiP 같은 다른 창이 잡혀서 이미 전체 화면인 창을 '아니다'로 보고 꺼 버렸다
         let win = NSApp.keyWindow.flatMap { $0.canBecomeMain ? $0 : nil } ?? NSApp.mainWindow
             ?? NSApp.windows.first { $0.canBecomeMain && $0.isVisible && $0.styleMask.contains(.fullScreen) }
@@ -44,7 +45,8 @@ final class Player {
         let windowFull = win?.styleMask.contains(.fullScreen) ?? false
         if videoFullscreen {
             videoFullscreen = false
-            if windowFull, videoOpenedFullScreen { win?.toggleFullScreen(nil) }
+            if windowFull, videoOpenedFullScreen, !keepWindow { win?.toggleFullScreen(nil) }
+            if keepWindow { videoOpenedFullScreen = false }
         } else {
             videoFullscreen = true
             videoOpenedFullScreen = !windowFull

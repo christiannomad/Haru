@@ -523,7 +523,7 @@ extension InnerTube {
     /// 본 영상을 내 유튜브 계정의 시청 기록에 남긴다. 맥·아이폰·아이패드(와 유튜브 앱)가 이 기록 하나를 같이 본다.
     /// 브라우저처럼 영상 정보를 받아, 거기 든 재생 보고 주소를 한 번 불러 준다.
     static func markWatched(videoID: String, cookies: [String: String]) async {
-        guard videoID.count == 11, let sid = cookies["SAPISID"] ?? cookies["__Secure-3PAPISID"] else { return }
+        guard videoID.count == 11, !noHistory.contains(videoID), let sid = cookies["SAPISID"] ?? cookies["__Secure-3PAPISID"] else { return }
         let ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
         let cookie = cookies.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
         let config = URLSessionConfiguration.ephemeral
@@ -622,6 +622,8 @@ extension InnerTube {
     /// 한 영상을 보는 동안 계속 같은 값을 써야 유튜브가 한 번의 시청으로 본다
     @Guarded private static var cpns: [String: String] = [:]
     @Guarded private static var pinged = Set<String>()
+    /// 스포티파이에서 들은 곡(음원 id): 유튜브 시청 기록에 남기지 않는다
+    @Guarded static var noHistory = Set<String>()
     private static func cpnFor(_ id: String) -> String {
         if let c = cpns[id] { return c }
         let chars = Array("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")
@@ -637,7 +639,7 @@ extension InnerTube {
 
     /// 보던 지점이 저장될 때마다 부른다. 멈추거나 닫으면(5초 조용하면) 바로 보내고, 계속 보는 중엔 30초에 한 번.
     static func queueResumePush(id: String, time: Double, duration: Double) {
-        guard let push = resumePusher, id.count == 11 else { return }
+        guard let push = resumePusher, id.count == 11, !noHistory.contains(id) else { return }
         let token = (pushTokens[id] ?? 0) + 1
         pushTokens[id] = token
         let due = Date().timeIntervalSince(lastPush[id] ?? .distantPast) > 30
@@ -680,7 +682,7 @@ extension InnerTube {
 
     /// 여기서 본 지점을 내 계정에 알린다 (유튜브 앱·브라우저에서 이어 볼 수 있게)
     static func reportPosition(videoID: String, position: Double, duration: Double, cookies: [String: String]) async {
-        guard videoID.count == 11, duration > 30, position >= 10 else { return }
+        guard videoID.count == 11, !noHistory.contains(videoID), duration > 30, position >= 10 else { return }
         let session = ephemeral()
         defer { session.finishTasksAndInvalidate() }
         if !pinged.contains(videoID) { await markWatched(videoID: videoID, cookies: cookies) }

@@ -88,6 +88,7 @@ final class SpotifyAccount {
             // 영어 버전 음원으로 잘못 맞춰진 곡은 기억에서 지워 다시 찾게 한다
             matches = matches.filter { !["70F5Bq8kPLg"].contains($0.value.id) }
         }
+        InnerTube.noHistory = Set(matches.values.map(\.id))
     }
 
     // MARK: 로그인 (PKCE + 127.0.0.1 콜백)
@@ -304,6 +305,7 @@ final class SpotifyAccount {
         inflight[s.id] = nil
         if let r {
             matches[s.id] = r
+            InnerTube.noHistory.insert(r.id)
             if let d = try? JSONEncoder().encode(matches) { try? d.write(to: matchFile, options: .atomic) }
         } else {
             missing.insert(s.id)
