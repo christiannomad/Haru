@@ -17,7 +17,7 @@ struct PlayerLayerView: NSViewRepresentable {
             }
             wantsLayer = true
             layer = CALayer()
-            layer?.backgroundColor = NSColor.black.cgColor
+            layer?.backgroundColor = NSColor.clear.cgColor   // 검은 바탕은 감싸는 쪽이 깐다
             playerLayer.videoGravity = .resizeAspect
             layer?.addSublayer(playerLayer)
         }
@@ -47,6 +47,10 @@ struct VideoStage: View {
     @Environment(Player.self) private var player
     @Binding var theater: Bool
     var fullscreen = false
+    @AppStorage("ambilight") private var ambient = true
+    @AppStorage("captionScale") private var captionScale = 1.0
+    @State private var sizeNotice: String?
+    @State private var sizeTask: Task<Void, Never>?
     @State private var showControls = true
     @State private var hideTask: Task<Void, Never>?
     @State private var flash: String?
@@ -55,7 +59,9 @@ struct VideoStage: View {
     var body: some View {
         GeometryReader { geo in
             ZStack {
-                Color.black
+                // 앰비언트 라이트: 전체 화면은 위아래 검은 여백에 빛을 채우고, 재생 화면은 바탕(NowPlaying)이 그린다
+                if fullscreen || !ambient { Color.black }
+                if fullscreen && ambient { AmbilightLayer(player: player.avPlayer, stage: CGRect(origin: .zero, size: geo.size)) }
                 PlayerLayerView(player: player.avPlayer)
 
                 if player.videoLoading {
@@ -76,7 +82,7 @@ struct VideoStage: View {
                     VStack {
                         Spacer()
                         Text(caption)
-                            .font(.system(size: max(14, geo.size.height * 0.04), weight: .medium))
+                            .font(.system(size: max(14, geo.size.height * 0.04) * captionScale, weight: .medium))
                             .foregroundStyle(.white)
                             .multilineTextAlignment(.center)
                             .padding(.horizontal, 10)
@@ -84,6 +90,42 @@ struct VideoStage: View {
                             .background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 4))
                             .padding(.bottom, showControls ? 70 : 24)
                             .animation(.easeOut(duration: 0.2), value: showControls)
+                    }
+                    .allowsHitTesting(false)
+                }
+
+                if let n = player.captionNotice {
+                    VStack {
+                        Text(n).font(.system(size: 14, weight: .semibold)).foregroundStyle(.white)
+                            .padding(.horizontal, 14).padding(.vertical, 8)
+                            .glassEffect(.regular, in: .capsule)
+                            .padding(.top, 20)
+                        Spacer()
+                    }
+                    .allowsHitTesting(false)
+                }
+
+                if let n = player.skipNotice {
+                    VStack {
+                        HStack(spacing: 10) {
+                            Text("\(n.seg.label) 구간을 건너뛰었어요").font(.system(size: 14, weight: .semibold))
+                            Button("되돌리기") { player.undoSkip() }
+                                .buttonStyle(.plain).font(.system(size: 14, weight: .bold)).foregroundStyle(.yellow)
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14).padding(.vertical, 8)
+                        .background(.black.opacity(0.75), in: Capsule())
+                        .padding(.top, 20)
+                        Spacer()
+                    }
+                    .transition(.opacity)
+                } else if let sizeNotice = sizeNotice ?? player.toast {
+                    VStack {
+                        Text(sizeNotice).font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
+                            .padding(.horizontal, 12).padding(.vertical, 6)
+                            .background(.black.opacity(0.7), in: Capsule())
+                            .padding(.top, 20)
+                        Spacer()
                     }
                     .allowsHitTesting(false)
                 }
@@ -101,8 +143,16 @@ struct VideoStage: View {
                 // 클릭 영역
                 Color.clear
                     .contentShape(Rectangle())
-                    .onTapGesture(count: 2) { toggleFullScreen() }
-                    .onTapGesture { if Date().timeIntervalSince(AppActivation.lastActive) > 0.4 { togglePlay() } }
+                    // 누르고 있으면 2배속, 떼면 원래대로
+                    .onLongPressGesture(minimumDuration: 0.35, maximumDistance: 30, perform: { player.beginBoost() },
+                                        onPressingChanged: { pressing in if !pressing { player.endBoost() } })
+                    // 더블클릭 = 전체 화면 켜고 끄기. 두 번째 클릭을 직접 세서 놓치지 않는다 (첫 클릭의 멈춤은 되돌린다)
+                    .onTapGesture {
+                        guard Date().timeIntervalSince(AppActivation.lastActive) > 0.4,
+                              Date().timeIntervalSince(player.boostEndedAt) > 0.3 else { return }
+                        togglePlay()
+                        if NSApp.currentEvent?.clickCount == 2 { toggleFullScreen() }
+                    }
 
                 VStack {
                     Spacer()
@@ -120,6 +170,14 @@ struct VideoStage: View {
                 }
             }
             .onAppear { poke() }
+            .onChange(of: captionScale) { _, v in
+                sizeNotice = "자막 크기 \(Int((v * 100).rounded()))%"
+                sizeTask?.cancel()
+                sizeTask = Task {
+                    try? await Task.sleep(for: .seconds(1.2))
+                    if !Task.isCancelled { sizeNotice = nil }
+                }
+            }
         }
     }
 
@@ -167,10 +225,25 @@ struct VideoControls: View {
                 Text("\(formatTime(player.currentTime)) / \(formatTime(player.duration))")
                     .font(.callout.monospacedDigit())
                     .foregroundStyle(.white.opacity(0.9))
-                if let v = player.video, !v.title.isEmpty {
+                if let c = player.currentChapter {
+                    Text("· \(c.title)").font(.callout.weight(.semibold)).foregroundStyle(.white.opacity(0.9)).lineLimit(1)
+                } else if let v = player.video, !v.title.isEmpty {
                     Text("· \(v.title)").font(.callout).foregroundStyle(.white.opacity(0.6)).lineLimit(1)
                 }
                 Spacer()
+
+                if !player.chapters.isEmpty {
+                    Menu {
+                        ForEach(Array(player.chapters.enumerated()), id: \.offset) { i, c in
+                            Button { player.seek(to: c.start) } label: {
+                                let now = Chapters.current(player.chapters, at: player.currentTime) == i
+                                Text("\(now ? "▶ " : "")\(formatTime(c.start))  \(c.title)")
+                            }
+                        }
+                    } label: { Image(systemName: "list.bullet.indent") }
+                    .menuStyle(.button).menuIndicator(.hidden).fixedSize()
+                    .help("챕터")
+                }
 
                 // 자막 버튼 (CC)
                 Button { toggleCaptions() } label: {
@@ -226,7 +299,16 @@ struct SettingsMenu: View {
                     }
                 }
             }
-            Toggle("앰비언트 모드 (영상 색 번짐)", isOn: Binding(get: { UserDefaults.standard.object(forKey: "ambilight") as? Bool ?? true },
+            Section("재생 속도") {
+                ForEach(Player.speeds, id: \.self) { s in
+                    Button { player.speed = s } label: {
+                        if player.speed == s { Label(player.speedText(s), systemImage: "checkmark") } else { Text(player.speedText(s)) }
+                    }
+                }
+            }
+            Toggle("낚시 제목 바로잡기 (DeArrow)", isOn: Binding(get: { YTExtras.dearrowEnabled }, set: { UserDefaults.standard.set($0, forKey: "dearrow") }))
+            Toggle("스폰서·홍보 구간 건너뛰기", isOn: Binding(get: { SponsorBlock.enabled }, set: { UserDefaults.standard.set($0, forKey: "sponsorBlock") }))
+            Toggle("앰비언트 라이트", isOn: Binding(get: { UserDefaults.standard.object(forKey: "ambilight") as? Bool ?? true },
                                                        set: { UserDefaults.standard.set($0, forKey: "ambilight") }))
             Section("자막") {
                 Button { player.subtitle = nil } label: {
@@ -277,16 +359,22 @@ struct VideoScrubber: View {
                     Capsule().fill(.white.opacity(0.35)).frame(width: hx)
                 }
                 Capsule().fill(.red).frame(width: max(0, x))
+                ForEach(player.chapters.dropFirst(), id: \.self) { c in
+                    Rectangle().fill(.black.opacity(0.75)).frame(width: 2)
+                        .offset(x: CGFloat(c.start / dur) * geo.size.width - 1)
+                }
                 Circle().fill(.red)
                     .frame(width: hover || dragValue != nil ? 13 : 0, height: hover || dragValue != nil ? 13 : 0)
                     .offset(x: x - 6.5)
                 if let hx = hoverX {
-                    Text(formatTime(Double(hx / geo.size.width) * dur))
+                    let hoverT = Double(hx / geo.size.width) * dur
+                    Text(formatTime(hoverT) + (Chapters.current(player.chapters, at: hoverT).map { "  " + player.chapters[$0].title } ?? ""))
                         .font(.caption.monospacedDigit().weight(.semibold))
+                        .lineLimit(1).fixedSize()
                         .foregroundStyle(.white)
                         .padding(.horizontal, 6).padding(.vertical, 3)
                         .background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 4))
-                        .offset(x: min(max(hx - 22, 0), geo.size.width - 44), y: -22)
+                        .offset(x: min(max(hx - 22, 0), max(0, geo.size.width - 200)), y: -22)
                 }
             }
             .frame(height: hover || dragValue != nil ? 5 : 3)

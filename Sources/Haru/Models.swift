@@ -133,5 +133,24 @@ enum VideoResume {
             for (k, _) in a.sorted(by: { ($0.value.last ?? 0) < ($1.value.last ?? 0) }).prefix(a.count - 500) { a[k] = nil }
         }
         all = a
+        if let v = a[id] { InnerTube.queueResumePush(id: id, time: v[0], duration: v[1]) }
+    }
+
+    /// 유튜브 계정에 남은 시청 지점(본 비율 0~100)을 가져와 합친다.
+    /// 방금 여기서 본 것(90초 안)이나 거의 같은 지점(10초 안)은 건드리지 않는다.
+    static func mergeRemote(_ percents: [String: Double], durations: [String: Double]) {
+        var a = all, changed = false
+        let now = Date().timeIntervalSince1970
+        for (id, pct) in percents where pct > 0 {
+            let dur = durations[id] ?? a[id]?[1] ?? 0
+            guard dur > 30 else { continue }
+            let remote = dur * min(pct, 100) / 100
+            if let v = a[id], v.count >= 3, now - v[2] < 90 || abs(v[0] - remote) < 10 { continue }
+            if pct >= 97 { a[id] = [dur, dur, now - 100] }
+            else if remote >= 10 { a[id] = [remote, dur, now - 100] }
+            else { continue }
+            changed = true
+        }
+        if changed { all = a }
     }
 }

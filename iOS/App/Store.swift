@@ -64,6 +64,7 @@ final class Store {
     }
 
     init() {
+        InnerTube.resumePusher = { id, t, d in await YTAccount.reportPosition(id, t, d) }
         importBundledData()
         refreshBundledSpotify()
         load()
@@ -215,6 +216,7 @@ final class Store {
         // 무대·라이브 영상이 음원으로 잘못 잡힌 곡 바로잡기 (영상 id → 앨범 음원)
         if let u = Bundle.main.url(forResource: "Data", withExtension: nil)?.appendingPathComponent("match_fixes.json"),
            let d = try? Data(contentsOf: u), let fix = try? JSONDecoder().decode([String: Track].self, from: d) {
+            fixes = fix
             matches = matches.mapValues { fix[$0.id] ?? $0 }
             swaps = swaps.mapValues { fix[$0.id] ?? $0 }
             recent = recent.map { fix[$0.id] ?? $0 }
@@ -319,7 +321,7 @@ final class Store {
     /// 유튜브 탭을 열 때마다 새 영상 받기 (30초 안에는 다시 안 받음)
     func refreshFresh(force: Bool = false) async {
         guard !ytFreshLoading else { return }
-        if !force, Date().timeIntervalSince(ytFreshAt) < 30, !ytFresh.isEmpty { return }
+        if !force, Date().timeIntervalSince(ytFreshAt) < 8, !ytFresh.isEmpty { return }
         ytFreshLoading = true
         defer { ytFreshLoading = false }
         var seeds: [String] = []
@@ -327,16 +329,22 @@ final class Store {
             let c = (t.channel ?? t.artist)
             seeds.append(c.hasSuffix(" - Topic") ? String(c.dropLast(8)) : c)
         }
+        // 들어올 때마다 다른 채널들로 찾아서 영상이 바뀌게
+        seeds = Array(Set(seeds)).shuffled()
         if seeds.isEmpty { seeds = ["music", "kpop", "trending"] }
         let watched = Set(ytHistory.map(\.id))
         let r = await YTAPI.freshFeed(seeds: seeds, exclude: watched)
-        if !r.isEmpty { ytFresh = r; ytFreshAt = Date() }
+        if !r.isEmpty { ytFresh = r.shuffled(); ytFreshAt = Date() }
     }
 
     /// 다른 기기에서 본 것까지 받아 오기
-    func refreshHistory() async {
-        guard YTAccount.loggedIn, let h = await YTAccount.history(), !h.isEmpty, YTAccount.loggedIn else { return }
+    @ObservationIgnored private var lastHistory = Date.distantPast
+    func refreshHistory(minGap: TimeInterval = 0) async {
+        guard YTAccount.loggedIn, Date().timeIntervalSince(lastHistory) >= minGap else { return }
+        lastHistory = Date()
+        guard let h = await YTAccount.history(), !h.isEmpty, YTAccount.loggedIn else { return }
         ytHistory = h
+        mergeRemoteRecent(h)
         saveYouTube()
     }
 
@@ -344,7 +352,23 @@ final class Store {
         ytHistory.removeAll { $0.id == t.id }
         ytHistory.insert(t, at: 0)
     }
+    /// 다른 기기에서 들은 노래를 최근 재생 맨 앞에 합친다
+    func mergeRemoteRecent(_ remote: [Track]) {
+        let known = Set(recent.map(\.id))
+        var fresh: [Track] = []
+        for t in remote {
+            if known.contains(t.id) { break }
+            if (t.duration ?? 0) > 600 || t.id.count != 11 { continue }
+            fresh.append(t)
+        }
+        guard !fresh.isEmpty else { return }
+        recent = fresh + recent
+        if recent.count > 300 { recent.removeLast(recent.count - 300) }
+        saveLibrary()
+    }
+
     func didPlay(_ t: Track) {
+        if YTAccount.loggedIn { Task { await YTAccount.markWatched(t.id) } }
         recent.removeAll { $0.id == t.id }
         recent.insert(t, at: 0)
         if recent.count > 300 { recent.removeLast(recent.count - 300) }
@@ -359,6 +383,9 @@ final class Store {
         if let m = matches[s.id] { return m }
         return Track(id: "sp:" + s.id, title: s.name, artist: s.artistText, duration: Double(s.durationMs) / 1000, channel: nil)
     }
+
+    /// 라이브·뮤비로 잘못 잡혔던 영상 → 앨범 음원 (대기열에도 쓴다)
+    @ObservationIgnored private(set) var fixes: [String: Track] = [:]
 
     func resolve(_ t: Track) async -> Track? {
         if t.id.hasPrefix("sp:") {
@@ -398,6 +425,10 @@ final class Store {
             var found = spotifyLiked.first { s in
                 normalizeForMatch(s.name) == title && s.artists.contains { let a = normalizeForMatch($0); return !a.isEmpty && who.contains(a) }
             }?.image
+            // 유튜브 뮤직이 이 음원에 붙여 둔 커버 (버전별 앨범도 그 버전 그대로)
+            if found == nil, t.isArtTrack, let u = await YTMusicArt.url(t.id) {
+                found = u.absoluteString.replacingOccurrences(of: #"=w\d+-h\d+[^"]*$"#, with: "=w600-h600", options: .regularExpression)
+            }
             if found == nil { found = await AlbumArt.shared.url(for: t, size: 100)?.absoluteString }
             guard let found else { return }
             art[t.id] = found

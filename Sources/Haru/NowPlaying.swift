@@ -10,10 +10,15 @@ struct NowPlayingView: View {
     @Binding var isPresented: Bool
     @State private var theater = false
     @State private var uploadText: String?
+    @State private var dislikeText: String?
+    @State private var betterTitle: String?
+    @AppStorage("dearrow") private var dearrow = true
     @State private var panelHidden = false
     @AppStorage("lyricsShowTranslation") private var showTranslation = true
     @AppStorage("lyricsShowRoman2") private var showRoman = false
+    @AppStorage("ambilight") private var ambient = true
 
+    private var glowing: Bool { ambient && player.mode == .video }
     private var showPanel: Bool { !panelHidden && !theater }
 
     @State private var fullScreen = NSApp.keyWindow?.styleMask.contains(.fullScreen) ?? false
@@ -23,14 +28,26 @@ struct NowPlayingView: View {
         // (배경만 안전 영역을 무시하게 하면 ZStack 전체가 커져서 내용이 위로 밀려 잘렸다)
         GeometryReader { root in
             VStack(spacing: 0) {
-                topBar
+                topBar.shadow(color: .black.opacity(glowing ? 0.55 : 0), radius: 4)
                 GeometryReader { geo in
                     content(geo.size)
                         .frame(width: geo.size.width, height: geo.size.height)
                 }
             }
             .frame(width: root.size.width, height: root.size.height)
-            .background { NowPlayingBackground() }
+            // 영상 + 앰비언트 라이트: 검은 배경 위에 영상 색만 번진다. 그 밖에는 원래 배경
+            .backgroundPreferenceValue(VideoFrameKey.self) { anchor in
+                if ambient && player.mode == .video {
+                    ZStack {
+                        Color.black
+                        GeometryReader { p in
+                            if let anchor { AmbilightLayer(player: player.avPlayer, stage: p[anchor], spill: showPanel ? p.size : nil) }
+                        }
+                    }
+                } else {
+                    NowPlayingBackground()
+                }
+            }
         }
         .ignoresSafeArea()
         .onChange(of: player.queueToggleRequest) { _, _ in
@@ -42,6 +59,7 @@ struct NowPlayingView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { _ in fullScreen = true }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { _ in fullScreen = false }
         .foregroundStyle(.primary)
+        .transformEnvironment(\.colorScheme) { if ambient && player.mode == .video { $0 = .dark } }
         .animation(.spring(duration: 0.45), value: showPanel)
         .animation(.spring(duration: 0.45), value: player.sidePanel)
     }
@@ -62,6 +80,9 @@ struct NowPlayingView: View {
                 circleButton("arrow.up.left.and.arrow.down.right", help: "전체 화면") {
                     NSApp.keyWindow?.toggleFullScreen(nil)
                 }
+                SpeedMenu()
+                SleepMenu()
+                EQMenu()
                 if let t = player.current {
                     Menu {
                         TrackMenu(track: t, play: nil)
@@ -84,13 +105,14 @@ struct NowPlayingView: View {
                 }
                 panelButton(.lyrics, "quote.bubble.fill", help: "가사")
                 panelButton(.comments, "bubble.left.and.text.bubble.right.fill", help: "댓글")
-                panelButton(.upNext, "list.bullet", help: "다음 트랙")
+                panelButton(.upNext, "list.bullet", help: "다음 영상")
             }
             VStack(spacing: 1) {
                 Text("PLAYING FROM").font(.system(size: 10, weight: .semibold)).opacity(0.75)
                 Text(playingFrom).font(.system(size: 13, weight: .bold)).lineLimit(1)
             }
             .frame(maxWidth: 420)
+            .padding(.horizontal, 360)   // 오른쪽 버튼 자리만큼 비워 겹치지 않게
             .allowsHitTesting(false)
         }
         .frame(height: 50)
@@ -129,26 +151,32 @@ struct NowPlayingView: View {
         // 창이 좁아지면 여백도 같이 줄인다 (고정 여백이면 내용이 창 밖으로 밀려 잘린다)
         let hPad: CGFloat = min(56, max(16, size.width * 0.04))
         if player.mode == .video {
+            // 영상은 창에 꽉 차게: 여백은 최소, 아래에는 제목·버튼 한 줄만 (진행 바·음량은 영상 위 컨트롤에 있다)
+            let hPad: CGFloat = 20
             let gap: CGFloat = min(40, max(16, size.width * 0.025))
             let panelW: CGFloat = showPanel ? min(440, max(240, size.width * 0.30)) : 0
             // 왼쪽 열이 실제로 쓸 수 있는 가로 폭 (이걸 넘는 폭을 주면 왼쪽이 잘린다)
             let colW = max(260, size.width - 2 * hPad - (showPanel ? gap + panelW : 0))
+            // 아래 한 줄(약 58) 과 간격·아래 여백을 뺀 높이에 맞춘 영상 폭
+            let videoW = min(colW, max(260, (size.height - 58 - 10 - 12) * 16 / 9))
             HStack(spacing: gap) {
-                VStack(spacing: 18) {
+                VStack(spacing: 10) {
                     VideoStage(theater: $theater)
                         .aspectRatio(16 / 9, contentMode: .fit)
                         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                        .background { AmbilightGlow(player: player.avPlayer) }
-                        .frame(maxWidth: colW, maxHeight: .infinity)
-                    controls(width: min(colW, 720))
+                        .anchorPreference(key: VideoFrameKey.self, value: .bounds) { $0 }
+                        .frame(maxWidth: colW)
+                    videoBar(width: videoW)
+                        .shadow(color: .black.opacity(glowing ? 0.55 : 0), radius: 4)   // 밝은 빛 위에서도 글자가 보이게
                 }
                 .frame(width: colW)
+                .frame(maxHeight: .infinity)
                 if showPanel {
                     panel.frame(width: panelW).transition(.move(edge: .trailing).combined(with: .opacity))
                 }
             }
             .padding(.horizontal, hPad)
-            .padding(.bottom, 30)
+            .padding(.bottom, 12)
         } else {
             // 커버 크기: 컨트롤(약 240pt)이 아래에 들어가도록
             let side = max(180, min(size.height - 250, showPanel ? (size.width - 2 * hPad) * 0.42 : 540, 600))
@@ -190,7 +218,6 @@ struct NowPlayingView: View {
                 HStack(alignment: .center, spacing: 12) {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(t.title).font(.system(size: 24, weight: .bold)).lineLimit(1)
-                        if player.mode == .video, let u = uploadText { Text(u).font(.system(size: 12)).foregroundStyle(.secondary) }
                         if t.artist.isEmpty {
                             Text(" ").font(.system(size: 21))
                         } else {
@@ -227,10 +254,55 @@ struct NowPlayingView: View {
                 .frame(maxWidth: .infinity)
         }
         .frame(width: width)
-        .task(id: "\(player.current?.id ?? "")\(player.mode == .video)") {
-            uploadText = nil
-            guard player.mode == .video, let id = player.current?.id, id.count == 11 else { return }
+    }
+
+    /// 영상 아래 한 줄: 제목·올린 사람 / 재생 버튼 / 하트·더보기
+    private func videoBar(width: CGFloat) -> some View {
+        HStack(spacing: 16) {
+            if let t = player.current {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(dearrow ? (betterTitle ?? t.title) : t.title).font(.system(size: 17, weight: .bold)).lineLimit(1)
+                        .help(betterTitle != nil && dearrow ? "원래 제목: \(t.title)" : "")
+                    HStack(spacing: 8) {
+                        if !t.artist.isEmpty {
+                            ArtistLinks(artist: t.artist, font: .system(size: 13)) { name in
+                                isPresented = false
+                                navigate(.artistName(name))
+                            }
+                        }
+                        if let u = uploadText { Text(u).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1) }
+                        if let d = dislikeText { Text(d).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1) }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                NPTransport(compact: true).fixedSize()
+                HStack(spacing: 10) {
+                    Button { library.toggleFavorite(t) } label: {
+                        Image(systemName: library.isFavorite(t) ? "heart.fill" : "heart")
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundStyle(library.isFavorite(t) ? Color.pink : Color.primary)
+                            .frame(width: 34, height: 34).background(.primary.opacity(0.12), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    Menu { TrackMenu(track: t, play: nil) } label: {
+                        Image(systemName: "ellipsis").font(.system(size: 15, weight: .bold))
+                            .frame(width: 34, height: 34).background(.primary.opacity(0.12), in: Circle())
+                    }
+                    .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+                }
+                .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+        }
+        .frame(width: width, height: 48)
+        .task(id: player.current?.id) {
+            uploadText = nil; dislikeText = nil; betterTitle = nil
+            guard let id = player.current?.id, id.count == 11 else { return }
             uploadText = await InnerTube.uploadText(videoID: id)
+            if player.videoSession {
+                if let v = await YTExtras.votes(id), player.current?.id == id { dislikeText = "👎 \(YTExtras.compact(v.dislikes))" }
+                let b = await YTExtras.betterTitle(id)
+                if player.current?.id == id { betterTitle = b }
+            }
         }
     }
 
@@ -238,10 +310,16 @@ struct NowPlayingView: View {
         switch player.sidePanel {
         case .lyrics: LyricsView(large: true)
         case .comments:
-            if let t = player.current { CommentsPanel(videoID: t.id) }
+            if let t = player.current {
+                CommentsPanel(videoID: t.id)
+                    .environment(\.openURL, OpenURLAction { url in
+                        if let s = Timestamps.seconds(from: url) { player.seek(to: s); return .handled }
+                        return .systemAction
+                    })
+            }
         case .upNext:
             VStack(alignment: .leading, spacing: 6) {
-                Text("다음 트랙").font(.system(size: 26, weight: .bold)).padding(.horizontal, 16).padding(.top, 20)
+                Text("다음 영상").font(.system(size: 26, weight: .bold)).padding(.horizontal, 16).padding(.top, 20)
                 UpNextList()
             }
         }
@@ -299,9 +377,10 @@ struct NPProgress: View {
 
 struct NPTransport: View {
     @Environment(Player.self) private var player
+    var compact = false
 
     var body: some View {
-        HStack(spacing: 40) {
+        HStack(spacing: compact ? 22 : 40) {
             Button { player.toggleShuffle() } label: {
                 Image(systemName: "shuffle").font(.system(size: 17, weight: .semibold))
                     .foregroundStyle(player.shuffleOn ? Color.green : Color.primary)
@@ -315,7 +394,7 @@ struct NPTransport: View {
             }
             .help("반복")
             Button { player.previous() } label: {
-                Image(systemName: "backward.fill").font(.system(size: 34))
+                Image(systemName: "backward.fill").font(.system(size: compact ? 18 : 34))
             }
             Button { player.togglePlay() } label: {
                 ZStack {
@@ -323,15 +402,15 @@ struct NPTransport: View {
                         ProgressView().controlSize(.large)
                     } else {
                         Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                            .font(.system(size: 50))
+                            .font(.system(size: compact ? 26 : 50))
                             .contentTransition(.symbolEffect(.replace))
                     }
                 }
-                .frame(width: 60, height: 60)
+                .frame(width: compact ? 40 : 60, height: compact ? 40 : 60)
                 .contentShape(Rectangle())
             }
             Button { player.next() } label: {
-                Image(systemName: "forward.fill").font(.system(size: 34))
+                Image(systemName: "forward.fill").font(.system(size: compact ? 18 : 34))
             }
             Button { player.setMode(player.mode == .video ? .audio : .video) } label: {
                 Image(systemName: player.mode == .video ? "music.note" : "play.rectangle").font(.system(size: 17, weight: .semibold))

@@ -44,6 +44,7 @@ struct NowPlayingView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var mode: Mode = .art
     @State private var scrub: Double?
+    @State private var showEQ = false
     @Namespace private var art
     enum Mode { case art, lyrics, queue }
 
@@ -52,6 +53,7 @@ struct NowPlayingView: View {
         let url = t.map { store.artURL($0, large: true) }
         ZStack {
         ArtBackground(url: url).ignoresSafeArea()
+            .sheet(isPresented: $showEQ) { EqualizerPanel().presentationDetents([.height(340)]) }
         GeometryReader { geo in
             VStack(spacing: 0) {
                 Capsule().fill(.white.opacity(0.35)).frame(width: 36, height: 5).padding(.top, 8).padding(.bottom, 10)
@@ -116,6 +118,10 @@ struct NowPlayingView: View {
                         }
                         .glassEffect(.regular.interactive(), in: Circle())
                     }
+                    Button { showEQ = true } label: {
+                        Image(systemName: "slider.vertical.3").font(.system(size: 16, weight: .semibold)).frame(width: 34, height: 34)
+                    }
+                    .glassEffect(.regular.interactive(), in: Circle())
                     TrackMenu(track: t) {
                         Image(systemName: "ellipsis").font(.system(size: 16, weight: .semibold)).frame(width: 34, height: 34)
                     }
@@ -384,7 +390,12 @@ struct LyricsPane: View {
         } else if player.lyricsLoading || player.lyrics == nil {
             ProgressView().tint(.white).frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            Text(L("가사가 없어요", "No lyrics")).font(.system(size: 22, weight: .bold)).foregroundStyle(.white.opacity(0.5)).frame(maxWidth: .infinity, maxHeight: .infinity)
+            VStack(spacing: 14) {
+                Text(L("가사가 없어요", "No lyrics")).font(.system(size: 22, weight: .bold)).foregroundStyle(.white.opacity(0.5))
+                Button(L("다시 찾기", "Search again")) { player.reloadLyrics() }
+                    .font(.system(size: 15, weight: .semibold)).buttonStyle(.bordered).tint(.white)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 

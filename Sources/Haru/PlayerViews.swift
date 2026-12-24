@@ -258,7 +258,7 @@ struct VolumeSlider: View {
 // MARK: 재생 화면 (YouTube Music 스타일)
 
 enum SidePanel: String, CaseIterable, Identifiable {
-    case upNext = "다음 트랙"
+    case upNext = "다음 영상"
     case lyrics = "가사"
     case comments = "댓글"
     var id: String { rawValue }

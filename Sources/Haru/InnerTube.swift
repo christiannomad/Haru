@@ -1,4 +1,17 @@
 import Foundation
+
+/// 여러 스레드가 함께 읽고 쓰는 전역 캐시용 자물쇠 래퍼.
+/// 딕셔너리를 자물쇠 없이 동시에 바꾸면 메모리가 깨져 앱이 이상하게 죽는다.
+@propertyWrapper
+final class Guarded<Value>: @unchecked Sendable {
+    private var value: Value
+    private let lock = NSLock()
+    init(wrappedValue: Value) { value = wrappedValue }
+    var wrappedValue: Value {
+        get { lock.lock(); defer { lock.unlock() }; return value }
+        _modify { lock.lock(); defer { lock.unlock() }; yield &value }
+    }
+}
 import AVFoundation
 import VideoToolbox
 import CryptoKit
@@ -78,6 +91,20 @@ enum InnerTube {
         monitor.start(queue: DispatchQueue(label: "mg.network"))
         return monitor
     }()
+
+    /// 유튜브가 지금 접속을 어느 나라로 보는지 (VPN 서버 위치와 다를 수 있다). 10분 동안 기억.
+    @Guarded private static var regionCache: (String, Date)?
+    static func detectedRegion() async -> String? {
+        if let (r, d) = regionCache, Date().timeIntervalSince(d) < 600 { return r }
+        var req = URLRequest(url: URL(string: "https://www.youtube.com/")!)
+        req.setValue(ua, forHTTPHeaderField: "User-Agent")
+        req.timeoutInterval = 6
+        guard let (d, _) = try? await session.data(for: req), let s = String(data: d, encoding: .utf8),
+              let r = s.range(of: #""GL":"([A-Z]{2})""#, options: .regularExpression) else { return nil }
+        let code = String(s[r].dropFirst(6).prefix(2))
+        regionCache = (code, Date())
+        return code
+    }
 
     /// 앱 시작 때 미리 받아 두면 첫 곡도 빠르다
     static func prewarm() { _ = watcher; Task { _ = await visitor.get() } }
@@ -207,6 +234,14 @@ extension InnerTube {
     /// 업로드 날짜 ("2024년 3월 5일 · 8개월 전"). 못 찾으면 nil.
     static func uploadText(videoID: String) async -> String? {
         if let c = uploadCache[videoID] { return c }
+        // 로그인 없는 player 응답엔 날짜가 빠져 있다 → 영상 페이지 정보(next)에서 읽는다
+        if let p = await primaryInfo(videoID: videoID),
+           let date = (p["dateText"] as? [String: Any])?["simpleText"] as? String {
+            let rel = (p["relativeDateText"] as? [String: Any])?["simpleText"] as? String
+            let out = [date, rel].compactMap { $0 }.joined(separator: " · ")
+            uploadCache[videoID] = out
+            return out
+        }
         guard let root = await player(videoID: videoID),
               let mf = (root["microformat"] as? [String: Any])?["playerMicroformatRenderer"] as? [String: Any],
               let raw = (mf["publishDate"] ?? mf["uploadDate"]) as? String else { return nil }
@@ -220,7 +255,28 @@ extension InnerTube {
         uploadCache[videoID] = out
         return out
     }
-    nonisolated(unsafe) private static var uploadCache: [String: String] = [:]
+    @Guarded private static var uploadCache: [String: String] = [:]
+
+    private static func primaryInfo(videoID: String) async -> [String: Any]? {
+        let body: [String: Any] = ["context": ["client": ["clientName": "WEB", "clientVersion": "2.20260701.00.00", "hl": ytHL, "gl": "KR"]], "videoId": videoID]
+        var req = URLRequest(url: URL(string: "https://www.youtube.com/youtubei/v1/next?prettyPrint=false")!)
+        req.httpMethod = "POST"
+        req.httpShouldHandleCookies = false
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        guard let (d, _) = try? await URLSession.shared.data(for: req),
+              let root = try? JSONSerialization.jsonObject(with: d) else { return nil }
+        func find(_ o: Any) -> [String: Any]? {
+            if let d = o as? [String: Any] {
+                if let r = d["videoPrimaryInfoRenderer"] as? [String: Any] { return r }
+                for v in d.values { if let r = find(v) { return r } }
+            } else if let a = o as? [Any] {
+                for v in a { if let r = find(v) { return r } }
+            }
+            return nil
+        }
+        return find(root)
+    }
 }
 
 extension InnerTube {
@@ -248,10 +304,23 @@ extension InnerTube {
         if n >= 1000 { return String(format: "조회수 %.1f천회", Double(n) / 1e3) }
         return "조회수 \(n)회"
     }
-    nonisolated(unsafe) private static var metaCache: [String: String] = [:]
+    @Guarded private static var metaCache: [String: String] = [:]
 }
 
 extension InnerTube {
+    @Guarded private static var origTitles: [String: String] = [:]
+    /// 올린 사람이 붙인 원래 제목. 검색·목록의 제목은 기기 언어(영어)로 번역돼 오는 일이 있어서 플레이어 응답의 것을 쓴다.
+    static func originalTitle(videoID: String) async -> String? {
+        if let t = origTitles[videoID] { return t }
+        guard let root = await player(videoID: videoID),
+              let t = (root["videoDetails"] as? [String: Any])?["title"] as? String, !t.isEmpty else { return nil }
+        origTitles[videoID] = t
+        return t
+    }
+    static func rememberOriginalTitle(_ root: [String: Any]?, videoID: String) {
+        if let t = (root?["videoDetails"] as? [String: Any])?["title"] as? String, !t.isEmpty { origTitles[videoID] = t }
+    }
+
     /// 채널 프로필 사진. 영상 페이지 정보(로그인 없이)에서 읽고 채널 이름별로 저장해 둔다. 못 찾으면 nil.
     static func channelAvatar(videoID: String, channel: String) async -> URL? {
         let key = channel.isEmpty ? videoID : channel
@@ -493,8 +562,8 @@ extension InnerTube {
             let raw = String(html[r][start.lowerBound...].dropLast())
             tracking = raw.replacingOccurrences(of: "\\u0026", with: "&").replacingOccurrences(of: "\\/", with: "/")
         }
-        let chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
-        let cpn = String((0..<16).map { _ in chars.randomElement()! })
+        let cpn = cpnFor(videoID)
+        defer { pinged.insert(videoID) }
         guard let tracking, var c = URLComponents(string: tracking), c.host?.hasSuffix("youtube.com") == true else { return }
         c.queryItems = (c.queryItems ?? []).filter { $0.name != "ver" && $0.name != "cpn" } + [URLQueryItem(name: "ver", value: "2"), URLQueryItem(name: "cpn", value: cpn)]
         if let u = c.url { _ = try? await session.data(for: request(u)) }
@@ -541,6 +610,159 @@ extension InnerTube {
             }
             let chosen = pick
             await MainActor.run { item.select(chosen, in: group) }
+        }
+        return out
+    }
+}
+
+
+// MARK: 시청 지점을 유튜브 계정과 맞추기
+
+extension InnerTube {
+    /// 한 영상을 보는 동안 계속 같은 값을 써야 유튜브가 한 번의 시청으로 본다
+    @Guarded private static var cpns: [String: String] = [:]
+    @Guarded private static var pinged = Set<String>()
+    private static func cpnFor(_ id: String) -> String {
+        if let c = cpns[id] { return c }
+        let chars = Array("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")
+        let c = String((0..<16).map { _ in chars.randomElement()! })
+        cpns[id] = c
+        return c
+    }
+
+    /// 앱이 정해 주는 보내기 함수 (로그인돼 있을 때만 보낸다)
+    nonisolated(unsafe) static var resumePusher: (@Sendable (String, Double, Double) async -> Void)?
+    @Guarded private static var pushTokens: [String: Int] = [:]
+    @Guarded private static var lastPush: [String: Date] = [:]
+
+    /// 보던 지점이 저장될 때마다 부른다. 멈추거나 닫으면(5초 조용하면) 바로 보내고, 계속 보는 중엔 30초에 한 번.
+    static func queueResumePush(id: String, time: Double, duration: Double) {
+        guard let push = resumePusher, id.count == 11 else { return }
+        let token = (pushTokens[id] ?? 0) + 1
+        pushTokens[id] = token
+        let due = Date().timeIntervalSince(lastPush[id] ?? .distantPast) > 30
+        Task {
+            if !due {
+                try? await Task.sleep(for: .seconds(5))
+                guard pushTokens[id] == token else { return }
+            }
+            lastPush[id] = Date()
+            await push(id, time, duration)
+        }
+    }
+
+    private static func authed(_ url: URL, cookies: [String: String], post: [String: Any]? = nil) -> URLRequest? {
+        guard let sid = cookies["SAPISID"] ?? cookies["__Secure-3PAPISID"] else { return nil }
+        let origin = "https://www.youtube.com"
+        let ts = Int(Date().timeIntervalSince1970)
+        let hash = Insecure.SHA1.hash(data: Data("\(ts) \(sid) \(origin)".utf8)).map { String(format: "%02x", $0) }.joined()
+        var r = URLRequest(url: url)
+        r.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
+        r.setValue(cookies.map { "\($0.key)=\($0.value)" }.joined(separator: "; "), forHTTPHeaderField: "Cookie")
+        r.setValue("0", forHTTPHeaderField: "X-Goog-AuthUser")
+        r.setValue("SAPISIDHASH \(ts)_\(hash)", forHTTPHeaderField: "Authorization")
+        r.setValue(origin, forHTTPHeaderField: "Origin")
+        r.setValue(origin, forHTTPHeaderField: "X-Origin")
+        if let post {
+            r.httpMethod = "POST"
+            r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            r.httpBody = try? JSONSerialization.data(withJSONObject: post)
+        }
+        return r
+    }
+
+    private static func ephemeral() -> URLSession {
+        let c = URLSessionConfiguration.ephemeral
+        c.httpShouldSetCookies = false
+        c.timeoutIntervalForRequest = 20
+        return URLSession(configuration: c)
+    }
+
+    /// 여기서 본 지점을 내 계정에 알린다 (유튜브 앱·브라우저에서 이어 볼 수 있게)
+    static func reportPosition(videoID: String, position: Double, duration: Double, cookies: [String: String]) async {
+        guard videoID.count == 11, duration > 30, position >= 10 else { return }
+        let session = ephemeral()
+        defer { session.finishTasksAndInvalidate() }
+        if !pinged.contains(videoID) { await markWatched(videoID: videoID, cookies: cookies) }
+        let body: [String: Any] = ["videoId": videoID, "context": ["client": ["clientName": "WEB", "clientVersion": "2.20251201.01.00", "hl": "ko", "gl": "KR"]]]
+        guard let req = authed(URL(string: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false")!, cookies: cookies, post: body),
+              let (d, _) = try? await session.data(for: req),
+              let root = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+              let base = (((root["playbackTracking"] as? [String: Any])?["videostatsWatchtimeUrl"]) as? [String: Any])?["baseUrl"] as? String,
+              var c = URLComponents(string: base), c.host?.hasSuffix("youtube.com") == true else { return }
+        let finished = duration - position < 20
+        let pos = finished ? duration : position
+        func t(_ x: Double) -> String { String(format: "%.3f", x) }
+        let drop: Set<String> = ["ver", "cpn", "cmt", "st", "et", "len", "state", "final"]
+        c.queryItems = (c.queryItems ?? []).filter { !drop.contains($0.name) } + [
+            .init(name: "ver", value: "2"), .init(name: "cpn", value: cpnFor(videoID)),
+            .init(name: "cmt", value: t(pos)), .init(name: "st", value: t(max(0, pos - 10))), .init(name: "et", value: t(pos)),
+            .init(name: "len", value: t(duration)), .init(name: "state", value: finished ? "ended" : "paused"),
+        ] + (finished ? [.init(name: "final", value: "1")] : [])
+        if let u = c.url, let r = authed(u, cookies: cookies) { _ = try? await session.data(for: r) }
+    }
+
+    /// 응답 안의 영상별 '본 비율'(0~100)
+    static func resumePercents(in root: Any) -> [String: Double] {
+        var out: [String: Double] = [:]
+        func percent(_ o: Any) -> Double? {
+            if let d = o as? [String: Any] {
+                for key in ["percentDurationWatched", "startPercent"] {
+                    if let p = d[key] as? Double { return p }
+                    if let p = d[key] as? Int { return Double(p) }
+                }
+                for v in d.values { if let p = percent(v) { return p } }
+            } else if let a = o as? [Any] {
+                for v in a { if let p = percent(v) { return p } }
+            }
+            return nil
+        }
+        func walk(_ o: Any) {
+            if let d = o as? [String: Any] {
+                if let v = (d["videoRenderer"] ?? d["compactVideoRenderer"] ?? d["gridVideoRenderer"] ?? d["playlistVideoRenderer"]) as? [String: Any],
+                   let id = v["videoId"] as? String {
+                    if let p = percent(v) { out[id] = p }
+                    return
+                }
+                if let l = d["lockupViewModel"] as? [String: Any], let id = l["contentId"] as? String {
+                    if let p = percent(l) { out[id] = p }
+                    return
+                }
+                for v in d.values { walk(v) }
+            } else if let a = o as? [Any] { a.forEach(walk) }
+        }
+        walk(root)
+        return out
+    }
+
+    /// 내 시청 기록의 영상별 본 비율 (맥용: 로그인 쿠키로 직접 받는다)
+    static func historyResume(cookies: [String: String]) async -> [String: Double] {
+        let session = ephemeral()
+        defer { session.finishTasksAndInvalidate() }
+        let ctx: [String: Any] = ["client": ["clientName": "WEB", "clientVersion": "2.20251201.01.00", "hl": "ko", "gl": "KR"]]
+        var body: [String: Any] = ["context": ctx, "browseId": "FEhistory"]
+        var out: [String: Double] = [:]
+        for _ in 0..<3 {
+            guard let req = authed(URL(string: "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false")!, cookies: cookies, post: body),
+                  let (d, _) = try? await session.data(for: req),
+                  let root = try? JSONSerialization.jsonObject(with: d) else { break }
+            out.merge(resumePercents(in: root)) { a, _ in a }
+            func token(_ o: Any) -> String? {
+                if let d = o as? [String: Any] {
+                    if let c = d["continuationItemRenderer"] as? [String: Any] {
+                        func find(_ x: Any) -> String? {
+                            if let dd = x as? [String: Any] { if let t = dd["token"] as? String { return t }; for v in dd.values { if let t = find(v) { return t } } }
+                            else if let a = x as? [Any] { for v in a { if let t = find(v) { return t } } }
+                            return nil
+                        }
+                        return find(c)
+                    }
+                    for v in d.values { if let t = token(v) { return t } }
+                } else if let a = o as? [Any] { for v in a { if let t = token(v) { return t } } }
+                return nil
+            }
+            guard let next = token(root) else { break }
+            body = ["context": ctx, "continuation": next]
         }
         return out
     }

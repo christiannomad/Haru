@@ -66,6 +66,8 @@ enum Route: Hashable {
     case artist(ArtistInfo)
     case artistName(String)
     case mix(Mix)
+    case channel(name: String, videoID: String)
+    case ytPlaylist(id: String, title: String)
     case favorites
 }
 
@@ -231,6 +233,26 @@ extension YTDLP {
         return false
     }
 
+    /// 앨범 재생목록들을 6개씩 받아 온다 (순서 유지)
+    private static func albumsInParallel(_ lists: [String], trusted: Set<String>, trustAll: Bool) async -> [[[String: Any]]] {
+        var res = [[[String: Any]]](repeating: [], count: lists.count)
+        await withTaskGroup(of: (Int, [[String: Any]]).self) { g in
+            var waiting = lists.enumerated().makeIterator()
+            var running = 0
+            while true {
+                while running < 6, let (i, l) = waiting.next() {
+                    let ok = trustAll || trusted.contains(l)
+                    g.addTask { (i, await albumTracks(l).map { e in var e = e; e["_trusted"] = ok; return e }) }
+                    running += 1
+                }
+                guard let (i, es) = await g.next() else { break }
+                res[i] = es
+                running -= 1
+            }
+        }
+        return res
+    }
+
     /// 아티스트의 곡들: 일반 검색 두 번을 합쳐 그 아티스트 곡만 남긴다.
     /// 공식 음원("아티스트 - Topic" 채널 자동 생성 음원)만. 조회수와 발매일 포함.
     /// 다른 가수 Topic 채널의 곡이라도 제목에 이 가수가 피처링으로 있으면 포함.
@@ -239,8 +261,9 @@ extension YTDLP {
     /// 곡 목록(중복 제거) + 발매 목록(앨범·EP·싱글, 버전별로 따로, 전곡·커버 포함)
     static func officialCatalog(_ a: ArtistInfo) async -> (songs: [OfficialSong], releases: [Album]) {
         let topic = a.name + " - Topic"
-        async let r1 = try? runRetrying(["--flat-playlist", "-J", "--no-warnings", "ytsearch80:\(topic)"])
-        async let r2 = try? runRetrying(["--flat-playlist", "-J", "--no-warnings", "ytsearch40:\(a.name) official audio topic"])
+        // async let 대신 Task: 결과를 기다리는 동안 배열을 늘려 가는 함수라, 섞었을 때 죽은 적이 있다 (2026-12-15)
+        let s1 = Task { await runRetrying(["--flat-playlist", "-J", "--no-warnings", "ytsearch80:\(topic)"]) }
+        let s2 = Task { await runRetrying(["--flat-playlist", "-J", "--no-warnings", "ytsearch40:\(a.name) official audio topic"]) }
         // 1) Topic 채널의 앨범/싱글 전곡 (가장 정확). 앨범 발매일은 첫 곡 하나로 확인.
         var raw: [[String: Any]] = []
         var albumDate: [String: String] = [:]   // 영상 id → 발매일
@@ -248,27 +271,17 @@ extension YTDLP {
         if a.topicID != nil || a.channelID != nil {
             // Topic 채널 첫 화면에는 앨범이 12개 정도만 나온다. 공식 아티스트 채널의 "발매" 탭에 전체 앨범·싱글이 있어 같이 쓴다.
             let tid = a.topicID, cid = a.channelID
-            async let homeTask: [String] = tid == nil ? [] : await topicAlbums(tid!)
-            async let relTask: [String] = cid == nil ? [] : await channelReleases(cid!)
-            let home = await homeTask, rel = await relTask
+            let homeTask = Task { () -> [String] in if let tid { return await topicAlbums(tid) }; return [] }
+            let relTask = Task { () -> [String] in if let cid { return await channelReleases(cid) }; return [] }
+            let home = await homeTask.value
+            var rel = await relTask.value
+            // '발매' 탭에는 싱글만 몇 개 나오는 가수가 있다(SM 등): 공식 채널의 앨범 재생목록(… - The 2nd Album 등)도 같이 쓴다
+            if let cid { rel += await channelAlbumPlaylists(cid) }
             // 가수 본인 채널 '발매' 탭에 있는 건 본인 발매 (레이블 채널 뮤비만 든 싱글도)
             let trusted = Set(home + rel)
             var seenList = Set<String>()
             let lists = Array((home + rel).filter { seenList.insert($0).inserted }.prefix(150))
-            func fetchAlbums(_ lists: [String], trustAll: Bool) async -> [[[String: Any]]] {
-                await withTaskGroup(of: (Int, [[String: Any]]).self) { g in
-                    var it = lists.enumerated().makeIterator(); var res = [[[String: Any]]](repeating: [], count: lists.count)
-                    func next() {
-                        if let (i, l) = it.next() {
-                            g.addTask { (i, await albumTracks(l).map { e in var e = e; e["_trusted"] = trustAll || trusted.contains(l); return e }) }
-                        }
-                    }
-                    for _ in 0..<6 { next() }
-                    for await (i, es) in g { res[i] = es; next() }
-                    return res
-                }
-            }
-            var albums = await fetchAlbums(lists, trustAll: false)
+            var albums = await albumsInParallel(lists, trusted: trusted, trustAll: false)
             // Topic 채널만 알고 공식 채널을 모르는 경우(활동명 변경 등): 본인 앨범 곡을 올린 채널이 공식 채널이다.
             // 그 채널의 "발매" 탭과 업로드(앨범에 없는 싱글·데모)까지 가져온다.
             let known = Set([tid, cid].compactMap { $0 })
@@ -283,11 +296,13 @@ extension YTDLP {
             }
             var uploads: [[String: Any]] = []
             if let off = official {
-                async let moreRel: [String] = off == cid ? [] : await channelReleases(off)
-                async let up = channelUploads(off)
-                let extra = Array(await moreRel.filter { seenList.insert($0).inserted }.prefix(80))
-                if !extra.isEmpty { albums += await fetchAlbums(extra, trustAll: true) }
-                uploads = await up.map { e in var e = e; e["_upload"] = true; return e }
+                let moreRel = off == cid ? [] : (await channelReleases(off) + (await channelAlbumPlaylists(off)))
+                let extra = Array(moreRel.filter { seenList.insert($0).inserted }.prefix(80))
+                if !extra.isEmpty {
+                    let more = await albumsInParallel(extra, trusted: trusted, trustAll: true)
+                    albums.append(contentsOf: more)
+                }
+                uploads = await channelUploads(off).map { e in var e = e; e["_upload"] = true; return e }
             }
             let firsts = albums.compactMap { $0.first?["id"] as? String }
             let dates = await fetchReleaseDates(ids: firsts)
@@ -301,7 +316,7 @@ extension YTDLP {
             }
             raw += uploads
         }
-        for r in [await r1, await r2] {
+        for r in [await s1.value, await s2.value] {
             guard let d = r?.data(using: .utf8),
                   let root = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
                   let es = root["entries"] as? [[String: Any]] else { continue }
@@ -564,6 +579,29 @@ extension YTDLP {
         return out
     }
 
+    /// 공식 채널의 재생목록 중 앨범(정규·미니·싱글·EP)인 것. 같은 앨범이 뮤비 목록과 "Official Audio" 목록으로 둘 다 있으면 음원 쪽만.
+    static func channelAlbumPlaylists(_ channelID: String) async -> [String] {
+        guard let out = await runRetrying(["--flat-playlist", "--print", "%(id)s\t%(title)s", "--no-warnings",
+                                           "https://www.youtube.com/channel/\(channelID)/playlists"]) else { return [] }
+        let isAlbum = #"(?i)(mini album|full album|studio album|single album|repackage|\b\d+(st|nd|rd|th)\s+(mini\s+|full\s+|studio\s+)?album|\balbum\b|\bep\b|미니\s*앨범|정규|싱글\s*앨범|앨범)"#
+        let notAlbum = #"(?i)(tour|concert|reaction|survival|vlog|episode|teaser|behind|sitcom|showcase|special video|fan meeting|fanmeeting|콘서트|투어|리액션|예능|브이로그)"#
+        var byKey: [String: (id: String, audio: Bool)] = [:]
+        var order: [String] = []
+        for line in out.split(separator: "\n") {
+            let p = line.split(separator: "\t", maxSplits: 1).map(String.init)
+            guard p.count == 2, !p[0].hasPrefix("OLAK5uy_") else { continue }
+            let title = p[1]
+            guard title.range(of: isAlbum, options: .regularExpression) != nil,
+                  title.range(of: notAlbum, options: .regularExpression) == nil else { continue }
+            let audio = title.lowercased().contains("official audio")
+            let key = flatText(title.replacingOccurrences(of: #"(?i)\|?\s*official audio"#, with: "", options: .regularExpression))
+            if let old = byKey[key] {
+                if audio && !old.audio { byKey[key] = (p[0], true) }
+            } else { byKey[key] = (p[0], audio); order.append(key) }
+        }
+        return order.compactMap { byKey[$0]?.id }
+    }
+
     /// 공식 아티스트 채널의 "발매" 탭: 앨범·싱글·EP 재생목록 id 전체
     /// 공식 채널 업로드 (최근 300개)
     static func channelUploads(_ channelID: String) async -> [[String: Any]] {
@@ -617,7 +655,7 @@ extension YTDLP {
               let d = out.data(using: .utf8),
               let root = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
               let es0 = root["entries"] as? [[String: Any]] else { return [] }
-        let albumTitle = root["title"] as? String ?? ""
+        let albumTitle = (root["title"] as? String ?? "").replacingOccurrences(of: #"(?i)\s*\|?\s*official audio"#, with: "", options: .regularExpression)
         // 재생목록 커버 = 앨범 커버 (정사각). 640px 짜리를 고른다
         let thumbs = root["thumbnails"] as? [[String: Any]] ?? []
         let art = (thumbs.first { ($0["width"] as? Int) == 640 } ?? thumbs.max { ($0["width"] as? Int ?? 0) < ($1["width"] as? Int ?? 0) })?["url"] as? String
@@ -1019,6 +1057,6 @@ func hasKana(_ s: String) -> Bool {
 
 /// 노래방·커버 음원 ("TAXI (By Jo Yuri)", "(Melody Karaoke Version)", "(Originally Performed By …)", "(Male Key)")
 func isKaraokeTitle(_ s: String) -> Bool {
-    s.range(of: #"(?i)\(by |\(originally|karaoke|originally perf|made famous|in the style of|tribute to|instrumental|\binst\.?\)|\bmr\b|melody ver|반주|노래방|male key|female key|music box|오르골|lullaby"#,
+    s.range(of: #"(?i)\(by |\(originally|karaoke|originally perf|made famous|in the style of|tribute to|instrumental|\binst\.?(?:\)|\]|$|\s)|\(inst|\[inst|\bmr\b|melody ver|반주|무반주|노래방|male key|female key|music box|오르골|lullaby|\bcover\b|커버|off vocal|カラオケ|オフボーカル|backing track|piano ver|nightcore|8d audio|연주곡"#,
             options: .regularExpression) != nil
 }

@@ -33,8 +33,8 @@ enum YTDLP {
         return []
     }
 
-    static func run(_ args: [String]) async throws -> String {
-        let out = try await runRaw(args)
+    static func run(_ args: [String], progress: (@Sendable (Double) -> Void)? = nil) async throws -> String {
+        let out = try await runRaw(args, progress: progress)
         return args.contains("--flat-playlist") ? await markTopicChannels(out) : out
     }
 
@@ -83,7 +83,7 @@ enum YTDLP {
         return str
     }
 
-    private static func runRaw(_ args: [String]) async throws -> String {
+    private static func runRaw(_ args: [String], progress: (@Sendable (Double) -> Void)? = nil) async throws -> String {
         guard let bin = binary else { throw YTError.notInstalled }
         // "--flat-playlist -J [--playlist-end N] 주소" 는 계속 켜 둔 yt-dlp 로 (새로 실행하는 것보다 빠르다)
         if let flat = flatRequest(args), let out = await YTWorker.shared.flatJSON(flat.url, end: flat.end) { return out }
@@ -113,6 +113,23 @@ enum YTDLP {
         p.standardError = errHandle
         p.standardInput = FileHandle.nullDevice
 
+        // 진행률: 출력 파일에 쌓이는 "[download]  42.3%" 줄을 0.4초마다 읽는다. 영상+소리를 따로 받으면 앞(영상)을 90% 로 친다.
+        let poll: Task<Void, Never>? = progress.map { report in
+            Task.detached {
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(400))
+                    guard let d = try? Data(contentsOf: outURL), !d.isEmpty else { continue }
+                    let text = String(decoding: d, as: UTF8.self)
+                    let stage = text.components(separatedBy: "[download] Destination:").count - 1
+                    guard let r = text.range(of: #"\[download\]\s+([0-9.]+)%"#, options: [.regularExpression, .backwards]) else { continue }
+                    let num = text[r].replacingOccurrences(of: "[download]", with: "").replacingOccurrences(of: "%", with: "").trimmingCharacters(in: .whitespaces)
+                    guard let pct = Double(num) else { continue }
+                    let v = pct / 100
+                    report(stage <= 1 ? v * 0.9 : 0.9 + v * 0.1)
+                }
+            }
+        }
+        defer { poll?.cancel() }
         let status: Int32 = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Int32, Error>) in
                 p.terminationHandler = { cont.resume(returning: $0.terminationStatus) }
@@ -314,6 +331,9 @@ enum YTDLP {
             .filter { $0.count >= 3 && !generic.contains($0) }
     }
 
+    /// 리듬게임 플레이·채보 영상에만 나오는 표시
+    private static let playVideo = #"clone ?hero|k-?shoot|\bksm\b|sound ?voltex|\bsdvx\b|osu!|beat ?saber|arcaea|phigros|chunithm|\bmaimai\b|beatmania|\biidx\b|guitar hero|custom (chart|map|song)|auto ?play|playthrough|perfect play|full combo|all (combo|perfect)|max ?combo|풀콤|성과|\b[45678]\s?b(\b|sc|mx|hd|nm)|\b(mxm|exh)\b|\d{2}\.\d{2}%|100\.\d+%|[☆★✦] ?\d"#
+
     /// 음원(Topic) 곡이면 아티스트·레이블 공식 채널의 MV/BGA를 찾고, 이미 영상이면 그대로 쓴다.
     static func findMusicVideo(for track: Track) async -> String {
         // 지금 영상이 이미 공식 뮤비면 그대로. 음원(Topic·Official Audio)·라이브·직캠·재업로드 등이면 뮤비를 찾는다.
@@ -343,7 +363,8 @@ enum YTDLP {
         let info = await releaseInfo(id: track.id)
         let labels = labelKeys(info.label)
 
-        var queries = ["\(plainArtist) \(track.title)", "\(plainArtist) \(baseTitle) MV", "\(plainArtist) \(baseTitle) official music video"]
+        var queries = ["\(plainArtist) \(track.title)", "\(plainArtist) \(baseTitle) MV", "\(plainArtist) \(baseTitle) official music video",
+                       "\(baseTitle) by \(plainArtist)"]
         if let l = labels.first { queries.append("\(baseTitle) \(l) MV") }
         var candidates: [Track] = []
         await withTaskGroup(of: [Track].self) { group in
@@ -356,6 +377,14 @@ enum YTDLP {
                 }
             }
             for await list in group { candidates += list }
+        }
+        // 리듬게임 곡은 공식 BGA가 DJMAX ARCHIVE 에 있는데 일반 검색에는 잘 안 떠서 채널 안을 따로 찾는다
+        if candidates.contains(where: { ($0.title + " " + ($0.channel ?? "")).lowercased().contains("djmax") }) {
+            var c = URLComponents(string: "https://www.youtube.com/channel/UCyWiQldYO_-yeLJC0j5oq2g/search")!
+            c.queryItems = [URLQueryItem(name: "query", value: baseTitle)]
+            if let u = c.url, let json = try? await run(["--flat-playlist", "--playlist-end", "8", "-J", "--no-warnings", u.absoluteString]) {
+                candidates += parseEntries(json).map { var t = $0; t.channel = "DJMAX ARCHIVE"; return t }
+            }
         }
         var seen = Set<String>([track.id])
         candidates = candidates.filter { !$0.isArtTrack && seen.insert($0.id).inserted }
@@ -390,12 +419,23 @@ enum YTDLP {
                 let pat = a.map { NSRegularExpression.escapedPattern(for: String($0)) }.joined(separator: "[^a-z0-9]?")
                 return hay.range(of: "(^|[^a-z0-9])\(pat)($|[^a-z0-9])", options: .regularExpression) != nil
             }
+            // 다른 사람의 리듬게임 플레이 영상은 뮤비가 아니다 (Clone Hero, K-Shoot, DJMAX 판정 영상 등)
+            let rest = lower.replacingOccurrences(of: baseTitle.lowercased(), with: " ")
+            if rest.range(of: Self.playVideo, options: .regularExpression) != nil { return nil }
+            if rest.contains("djmax respect"), !chLower.contains("djmax"), !rest.contains("bga") { return nil }
+            // 팬이 만든 영상(Fan Made·Unofficial·AMV·FMV), 인스트루멘털, 해설·분석 영상, 자막 편집본은 공식 뮤비가 아니다
+            if rest.range(of: #"unofficial\s*(m/?v|music|edit|video)|\(unofficial|\bamv\b|\bfmv\b|fan[\s-]?made|instrumental|\bedit music|분석|그냥자막|\(edit\)|remake"#, options: .regularExpression) != nil { return nil }
+            if ["unofficial", "fan page", "팬페이지", "amv", "fanmade"].contains(where: chLower.contains) { return nil }
             let artistInTitle = artistAlts.contains { has(lower, t, $0) }
             let artistChannel = artistAlts.contains { has(chLower, ch, $0) }
             // 가수 이름이 제목이나 채널에 없으면 다른 노래 (동요 "Pajama Song" 같은 것)
             guard artistInTitle || artistChannel else { return nil }
             let labelChannel = labels.contains { $0.count >= 4 && chLower.contains($0) }
             var s = 0
+            // 공식 BGA 모음 채널, "곡 by 작곡가" 꼴의 BGA 제목
+            if chLower.contains("djmax archive") || chLower == "djmax official" { s += 4 }
+            if rest.range(of: #"^\s*(\([^)]*\)\s*)?by\s"#, options: .regularExpression) != nil { s += 4 }
+            if rest.range(of: #"\bbga\b"#, options: .regularExpression) != nil { s += 3 }
             if artistChannel { s += 6 }
             if labelChannel { s += 4 }
             if artistInTitle { s += 2 }
@@ -407,8 +447,6 @@ enum YTDLP {
             if ["gameplay", "league of legends", "롤", "lol ", "highlights", "하이라이트", "patch", "full game", "vod", "stream", "방송"]
                 .contains(where: { lower.contains($0) }) { s -= 8 }
             if bad.contains(where: { lower.contains($0) }) { s -= 6 }
-            // 리듬게임 플레이 영상 ("4B SC", "8B MX" 등)
-            if lower.range(of: #"\b[4568]b\b"#, options: .regularExpression) != nil { s -= 6 }
             return (c, s)
         }
         // 점수 높은 순으로, 실제로 Topic(정지 화면 음원)이 아닌 첫 영상
@@ -578,16 +616,21 @@ enum YTDLP {
     static func runAgeAware(_ args: [String]) async throws -> String {
         do { return try await run(args) }
         catch {
-            guard error.localizedDescription.contains("confirm your age") else { throw error }
+            // 나이 확인이나 "로봇이 아닌지 확인" 요구(VPN 같은 공용 주소에서 자주 나온다)는 연결한 계정 쿠키로 다시 해 본다
+            let msg = error.localizedDescription
+            let bot = msg.contains("not a bot")
+            guard msg.contains("confirm your age") || bot else { throw error }
             let jar = await MainActor.run { YouTubeAccount.cookieFile }
             // yt-dlp 가 쿠키 파일을 다시 쓰므로 복사본을 넘긴다
             let copy = FileManager.default.temporaryDirectory.appendingPathComponent("mg-c-\(UUID().uuidString).txt")
             guard let data = try? Data(contentsOf: jar),
                   FileManager.default.createFile(atPath: copy.path, contents: data, attributes: [.posixPermissions: 0o600])
-            else { throw YTError.failed("연령 제한 영상이에요. 유튜브 계정을 연결하면 재생할 수 있어요.") }
+            else { throw bot ? error : YTError.failed("연령 제한 영상이에요. 유튜브 계정을 연결하면 재생할 수 있어요.") }
             defer { try? FileManager.default.removeItem(at: copy) }
             do { return try await run(["--cookies", copy.path] + args) }
-            catch { throw YTError.failed("연령 제한 영상이라 재생하지 못했어요. 연결한 계정에서 성인 확인이 됐는지 확인해 주세요.") }
+            catch {
+                if bot { throw error }
+                throw YTError.failed("연령 제한 영상이라 재생하지 못했어요. 연결한 계정에서 성인 확인이 됐는지 확인해 주세요.") }
         }
     }
 
@@ -652,19 +695,19 @@ enum YTDLP {
 
     // MARK: 영상 저장 (다운로드 폴더에 mp4)
 
-    static func downloadVideo(for track: Track) async throws -> URL {
+    static func downloadVideo(for track: Track, progress: (@Sendable (Double) -> Void)? = nil) async throws -> URL {
         let dir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
         var args = [
             "-f", "bv*[vcodec^=avc1][height<=1080]+ba[ext=m4a]/bv*[ext=mp4][height<=1080]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b",
             "--merge-output-format", "mp4",
             "-o", dir.path + "/%(title).150B [%(id)s].%(ext)s",
-            "--no-playlist", "--no-warnings", "--no-progress",
+            "--no-playlist", "--no-warnings", "--newline", "--progress",
             "--http-chunk-size", "10M",
             "--print", "after_move:filepath",
         ]
         if let ff = ffmpeg { args += ["--ffmpeg-location", ff] }
         args.append(track.watchURL)
-        let out = try await run(args)
+        let out = try await run(args, progress: progress)
         let path = out.split(separator: "\n").last.map(String.init) ?? ""
         guard FileManager.default.fileExists(atPath: path) else { throw YTError.failed("영상 파일을 받지 못했어요.") }
         return URL(fileURLWithPath: path)

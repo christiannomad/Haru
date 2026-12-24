@@ -9,6 +9,10 @@ struct MusicGlassApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     init() {
         URLCache.shared = URLCache(memoryCapacity: 80 << 20, diskCapacity: 400 << 20)
+        DispatchQueue.main.async { WatchBridge.shared.start() }
+        NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
+            Task { @MainActor in await Store.shared.refreshHistory(minGap: 60) }
+        }
     }
     var body: some Scene {
         WindowGroup {
@@ -52,6 +56,7 @@ struct RootView: View {
                 .navigationTransition(.zoom(sourceID: "np", in: ns))
         }
         .overlay { WatchHost() }
+        .onAppear { WatchState.shared.restoreLast() }
         .background { TranslationHost() }
         .alert(Downloads.shared.lastError ?? "", isPresented: Binding(get: { Downloads.shared.lastError != nil }, set: { if !$0 { Downloads.shared.lastError = nil } })) { Button("OK") {} }
         .environment(player)
@@ -329,6 +334,10 @@ struct ArtistView: View {
     @Environment(Store.self) private var store
     let name: String
     @State private var more: [Track] = []
+    @State private var albums: [DiscAlbum] = []
+    @State private var albumsLoading = true
+
+    private func mine0() -> [Track] { store.tracks(ofArtist: name) }
 
     var body: some View {
         let mine = store.tracks(ofArtist: name)
@@ -361,6 +370,25 @@ struct ArtistView: View {
                 }
                 .frame(height: 380)
 
+                if !albums.isEmpty || albumsLoading {
+                    Text(L("앨범 · 싱글", "Albums & Singles")).font(.system(size: 22, weight: .bold)).padding(.horizontal, 20).padding(.top, 20).padding(.bottom, 8)
+                    if albums.isEmpty { ProgressView().frame(maxWidth: .infinity).padding(.vertical, 20) }
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        LazyHStack(alignment: .top, spacing: 14) {
+                            ForEach(albums) { a in
+                                NavigationLink { YTPlaylistView(title: a.title, playlistID: a.id) } label: {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        Artwork(url: a.thumb, radius: 8).frame(width: 140, height: 140)
+                                        Text(a.title).font(.system(size: 13, weight: .semibold)).lineLimit(2).multilineTextAlignment(.leading)
+                                    }
+                                    .frame(width: 140, alignment: .leading)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 20)
+                    }
+                }
                 Text(L("인기곡", "Top Songs")).font(.system(size: 22, weight: .bold)).padding(.horizontal, 20).padding(.top, 20).padding(.bottom, 8)
                 LazyVStack(spacing: 0) {
                     ForEach(Array(all.enumerated()), id: \.offset) { i, t in
@@ -385,6 +413,21 @@ struct ArtistView: View {
         .task(id: name) {
             let r = await YouTubeSearch.search("\(name) topic")
             more = r.filter { $0.isArtTrack && (flatText($0.artist).contains(flatText(name)) || flatText(name).contains(flatText($0.artist))) }
+        }
+        .task(id: name) {
+            albumsLoading = true
+            albums = await Discography.albums(for: name)
+            albumsLoading = false
+            // 모든 앨범의 곡을 모아 곡 목록에도 넣는다 (같은 제목은 한 번만)
+            var seen = Set((mine0() + more).map { flatText($0.title) })
+            var collected: [Track] = []
+            for a in albums.prefix(40) {
+                let t = await ChannelAPI.playlist(a.id)
+                for x in t where (x.duration ?? 0) < 600 && seen.insert(flatText(x.title)).inserted {
+                    collected.append(Track(id: x.id, title: x.title, artist: name, duration: x.duration, channel: x.channel))
+                }
+                more += collected; collected = []
+            }
         }
     }
 }

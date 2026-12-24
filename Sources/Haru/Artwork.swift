@@ -47,6 +47,11 @@ final class ArtworkLoader {
                 if large, let hi = Self.hiRes(u), hi != u, let i = await Self.fetch(hi) { return i }
                 if let i = await Self.fetch(u) { return i }
             }
+            // 0.5순위: 유튜브 뮤직이 이 음원에 붙여 둔 커버 (버전별 앨범·멤버별 스페셜 앨범도 그 버전 그대로)
+            if track.isArtTrack, let u = await YTMusicArt.url(track.id) {
+                if large, let hi = Self.hiRes(u), hi != u, let i = await Self.fetch(hi) { return i }
+                if let i = await Self.fetch(u) { return i }
+            }
             // 1순위: 스포티파이에서 온 곡이면 스포티파이 앨범아트 (애플 뮤직에 없는 국내 앨범도 있다)
             if let s = await MainActor.run(body: { SpotifyAccount.shared.spotifyImage(forYouTube: track.id) }) {
                 // 300px → 큰 화면은 640px 주소로

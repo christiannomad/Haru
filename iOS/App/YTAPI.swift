@@ -210,6 +210,10 @@ struct YTChannel {
     static var line: [String: String] = [:]
     static var channelID: [String: String] = [:]
     static var avatar: [String: URL] = [:]
+    /// 채널 이름 → 프로필 사진 (영상 목록에 사진이 안 딸려 온 경우 이름으로 찾아 둔다)
+    static var avatarByName: [String: URL] = [:]
+    static var avatarMissing: Set<String> = []
+    static var avatarBusy: Set<String> = []
 }
 
 extension YTAPI {

@@ -132,6 +132,7 @@ struct YTPlaylistView: View {
                             capsule(L("셔플", "Shuffle"), "shuffle", Color.ytChip, .white) {
                                 let s = tracks.shuffled(); play(s[0], s)
                             }
+                            capsule(L("뒤집기", "Reverse"), "arrow.up.arrow.down", Color.ytChip, .white) { tracks.reverse() }
                         }
                     }
                     .frame(maxWidth: 640)
@@ -156,12 +157,19 @@ struct YTPlaylistView: View {
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         .task {
-            if tracks.isEmpty, let playlistID { tracks = await YTAPI.playlistVideos(playlistID) }
+            if tracks.isEmpty, let playlistID {
+                tracks = await ChannelAPI.playlist(playlistID)
+                if tracks.isEmpty { tracks = await YTAPI.playlistVideos(playlistID) }
+                if !tracks.isEmpty { VideoPlaylists.remember(tracks.map(\.id), list: playlistID) }
+            }
             loading = false
         }
     }
 
-    private func play(_ t: Track, _ list: [Track]) { WatchState.shared.open(WatchItem(track: t, list: list)) }
+    private func play(_ t: Track, _ list: [Track]) {
+        if let playlistID { VideoPlaylists.remember(list.map(\.id), list: playlistID) }
+        WatchState.shared.open(WatchItem(track: t, list: list, series: true))
+    }
 
     private func capsule(_ title: String, _ icon: String, _ bg: Color, _ fg: Color, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
@@ -177,7 +185,10 @@ struct ChannelView: View {
     let channelID: String
     var onPlay: ((Track, [Track]) -> Void)? = nil
     @State private var ch: YTChannel?
-    @State private var tab = 0
+    @State private var tabs: [ChTab] = []
+    /// nil = 홈
+    @State private var selected: ChTab?
+    @State private var pages: [String: ChPage] = [:]
     @State private var shorts: [YTShort]?
     @State private var lists: [YTChannelList]?
     @State private var loadingMore = false
@@ -185,7 +196,6 @@ struct ChannelView: View {
     @State private var shortsStart: YTShort?
     @State private var showAbout = false
 
-    private let tabs = [L("홈", "Home"), L("동영상", "Videos"), "Shorts", L("재생목록", "Playlists")]
     private var pad: Bool { UIDevice.current.userInterfaceIdiom == .pad }
 
     var body: some View {
@@ -208,8 +218,15 @@ struct ChannelView: View {
         .foregroundStyle(.white)
         .task(id: channelID) {
             if ch == nil { ch = await YTAPI.channel(channelID) }
+            if tabs.isEmpty { tabs = await ChannelAPI.tabs(channelID) }
             if shorts == nil { shorts = await YTAPI.channelShorts(channelID) }
             if lists == nil { lists = await YTAPI.channelPlaylists(channelID) }
+        }
+        .task(id: selected) {
+            guard let tab = selected, pages[tab.id] == nil else { return }
+            let p = await ChannelAPI.page(channelID, tab, channel: ch?.name ?? "")
+            guard !Task.isCancelled else { return }
+            pages[tab.id] = p
         }
         .watchOverlay($watching)
         .fullScreenCover(item: $shortsStart) { s in
@@ -254,18 +271,8 @@ struct ChannelView: View {
     private var tabBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 4) {
-                ForEach(tabs.indices, id: \.self) { i in
-                    Button { tab = i } label: {
-                        VStack(spacing: 10) {
-                            Text(tabs[i]).font(.system(size: 15, weight: .semibold)).foregroundStyle(tab == i ? .white : Color.ytGray)
-                            Rectangle().fill(tab == i ? Color.white : .clear).frame(height: 2)
-                        }
-                        .padding(.horizontal, 16).padding(.top, 10)
-                        .fixedSize()
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
+                tabButton(L("홈", "Home"), nil)
+                ForEach(tabs) { tabButton($0.title, $0) }
             }
         }
         .overlay(alignment: .bottom) { Rectangle().fill(.white.opacity(0.12)).frame(height: 0.5) }
@@ -273,10 +280,26 @@ struct ChannelView: View {
         .padding(.bottom, 10)
     }
 
+    private func tabButton(_ title: String, _ tab: ChTab?) -> some View {
+        Button { selected = tab } label: {
+            VStack(spacing: 10) {
+                Text(title).font(.system(size: 15, weight: .semibold)).foregroundStyle(selected == tab ? .white : Color.ytGray)
+                Rectangle().fill(selected == tab ? Color.white : .clear).frame(height: 2)
+            }
+            .padding(.horizontal, 16).padding(.top, 10)
+            .fixedSize()
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
     @ViewBuilder private func content(_ ch: YTChannel) -> some View {
-        switch tab {
-        case 0:
-            videos(ch, Array(ch.videos.prefix(pad ? 6 : 3)), more: false)
+        if let tab = selected {
+            if let p = pages[tab.id] {
+                page(p, tab: tab)
+            } else { empty(true) }
+        } else {
+            videos(ch, Array(ch.videos.prefix(pad ? 6 : 3)))
             if let s = shorts, !s.isEmpty {
                 sectionTitle("Shorts")
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -288,28 +311,83 @@ struct ChannelView: View {
                 sectionTitle(L("재생목록", "Playlists"))
                 ForEach(l.prefix(4)) { playlistLink($0) }
             }
-        case 1:
-            videos(ch, ch.videos, more: true)
-            if loadingMore { ProgressView().frame(maxWidth: .infinity).padding() }
-        case 2:
-            if let s = shorts, !s.isEmpty {
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: pad ? 5 : 3), spacing: 4) {
-                    ForEach(s) { shortCard($0) }
-                }
-                .padding(.horizontal, 4)
-            } else { empty(shorts == nil) }
-        default:
-            if let l = lists, !l.isEmpty { ForEach(l) { playlistLink($0) } } else { empty(lists == nil) }
         }
     }
 
-    private func videos(_ ch: YTChannel, _ list: [Track], more load: Bool) -> some View {
+    @ViewBuilder private func page(_ p: ChPage, tab: ChTab) -> some View {
+        if p.isEmpty { empty(false) }
+        if !p.videos.isEmpty {
+            VideoGrid {
+                ForEach(p.videos) { t in
+                    VideoCard(track: t, showAvatar: false, onTap: {
+                        if let onPlay { onPlay(t, p.videos) } else { watching = WatchItem(track: t, list: p.videos) }
+                    })
+                }
+            }
+        }
+        if !p.shorts.isEmpty {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: pad ? 5 : 3), spacing: 4) {
+                ForEach(p.shorts) { shortCard(YTShort(id: $0.id, title: $0.title, views: $0.views)) }
+            }
+            .padding(.horizontal, 4)
+        }
+        ForEach(p.lists) { l in
+            NavigationLink { YTPlaylistView(title: l.title, playlistID: l.id) } label: {
+                PlaylistRow(thumb: l.thumb, title: l.title, subtitle: ch?.name ?? "", badge: l.count).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        ForEach(p.posts) { postCard($0) }
+        if let token = p.next {
+            ProgressView().frame(maxWidth: .infinity).padding()
+                .task(id: token) { await more(token, tab: tab) }
+        }
+    }
+
+    private func postCard(_ p: ChPost) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                ChannelAvatar(name: p.author, url: p.avatar, size: 32)
+                Text(p.author).font(.system(size: 13, weight: .semibold))
+                Text(p.time).font(.system(size: 12)).foregroundStyle(Color.ytGray)
+            }
+            if !p.text.isEmpty { Text(p.text).font(.system(size: 14)).fixedSize(horizontal: false, vertical: true) }
+            if !p.images.isEmpty {
+                TabView {
+                    ForEach(p.images, id: \.self) { u in
+                        AsyncImage(url: u) { $0.resizable().scaledToFit() } placeholder: { ProgressView() }
+                    }
+                }
+                .tabViewStyle(.page)
+                .aspectRatio(1, contentMode: .fit)
+            }
+            ForEach(p.poll, id: \.self) { c in
+                Text(c).font(.system(size: 13)).frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10).background(Color.ytChip, in: RoundedRectangle(cornerRadius: 8))
+            }
+            if let v = p.video {
+                VideoCard(track: v, showAvatar: false, onTap: {
+                    if let onPlay { onPlay(v, [v]) } else { watching = WatchItem(track: v, list: [v]) }
+                })
+            }
+            HStack(spacing: 16) {
+                if !p.likes.isEmpty { Label(p.likes, systemImage: "hand.thumbsup") }
+                if !p.comments.isEmpty { Label(p.comments, systemImage: "bubble.left") }
+            }
+            .font(.system(size: 12)).foregroundStyle(Color.ytGray)
+        }
+        .padding(14)
+        .frame(maxWidth: 640, alignment: .leading)
+        .frame(maxWidth: .infinity)
+        .overlay(alignment: .bottom) { Rectangle().fill(.white.opacity(0.12)).frame(height: 0.5) }
+    }
+
+    private func videos(_ ch: YTChannel, _ list: [Track]) -> some View {
         VideoGrid {
             ForEach(list) { t in
                 VideoCard(track: t, showAvatar: false, onTap: {
                     if let onPlay { onPlay(t, ch.videos) } else { watching = WatchItem(track: t, list: ch.videos) }
                 })
-                .onAppear { if load, t == ch.videos.last { more() } }
             }
         }
     }
@@ -349,14 +427,11 @@ struct ChannelView: View {
         .buttonStyle(.plain)
     }
 
-    private func more() {
-        guard let c = ch, let t = c.next, !loadingMore else { return }
+    private func more(_ token: String, tab: ChTab) async {
+        guard !loadingMore else { return }
         loadingMore = true
-        Task {
-            let (v, n) = await YTAPI.channelMore(t, channel: c.name)
-            ch?.videos += v.filter { x in !(ch?.videos.contains(x) ?? false) }
-            ch?.next = n
-            loadingMore = false
-        }
+        defer { loadingMore = false }
+        let p = await ChannelAPI.more(token, channel: ch?.name ?? "")
+        pages[tab.id]?.append(p)
     }
 }

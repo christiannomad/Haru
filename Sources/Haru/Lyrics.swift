@@ -117,7 +117,7 @@ enum Lyrics {
         var req = URLRequest(url: u)
         req.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
         req.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
-        req.timeoutInterval = 7
+        req.timeoutInterval = 10
         guard let (d, _) = try? await URLSession.shared.data(for: req) else { return nil }
         return (try? JSONSerialization.jsonObject(with: d)) as? [String: Any]
     }
@@ -159,7 +159,7 @@ enum Lyrics {
         guard let url = comps.url else { return [] }
         var req = URLRequest(url: url)
         req.setValue("MusicGlass/1.0 (personal macOS player)", forHTTPHeaderField: "User-Agent")
-        req.timeoutInterval = 7
+        req.timeoutInterval = 10
         guard let (data, _) = try? await URLSession.shared.data(for: req) else { return [] }
         return (try? JSONDecoder().decode([Item].self, from: data)) ?? []
     }

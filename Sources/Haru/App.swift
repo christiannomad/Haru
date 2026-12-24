@@ -14,6 +14,12 @@ struct MusicGlassApp: App {
         FirstMouse.enableRepeatedly()
         AppActivation.observe()
         DispatchQueue.main.async { ClickGuard.install() }
+        YouTubeAccount.shared.onHistory = { lib.mergeRemoteRecent($0) }
+        // 앱을 켜거나 다시 돌아올 때마다 다른 기기에서 본·들은 기록 받기 (유튜브 탭을 열지 않아도)
+        NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
+            Task { await YouTubeAccount.shared.refreshHistory(minGap: 60) }
+        }
+        InnerTube.resumePusher = { id, t, d in await YouTubeAccount.shared.reportPosition(id, t, d) }
         // 메뉴 막대 아이콘 → 다이내믹 아일랜드 미니 플레이어
         DispatchQueue.main.async {
             IslandController.shared.setup(player: p, library: lib)
@@ -28,7 +34,7 @@ struct MusicGlassApp: App {
             ContentView()
                 .environment(player)
                 .environment(library)
-                .frame(minWidth: 900, minHeight: 580)
+                .frame(minWidth: 520, minHeight: 440)
         }
         .windowStyle(.hiddenTitleBar)   // 제목줄 띠 없이 창 버튼만
         .commands {

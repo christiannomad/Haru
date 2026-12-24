@@ -101,7 +101,14 @@ struct SearchView: View {
                             }
                         }
                     } else if !loading {
-                        Text(L("'\(searched)'에 대한 결과가 없어요", "No results for '\(searched)'")).foregroundStyle(Color.spGray).frame(maxWidth: .infinity).padding(.top, 60)
+                        VStack(spacing: 8) {
+                            Text(L("'\(searched)'에 대한 결과가 없어요", "No results for '\(searched)'")).foregroundStyle(Color.spGray)
+                            if let e = YouTubeSearch.lastError {
+                                Text(e).font(.footnote).foregroundStyle(.orange).multilineTextAlignment(.center)
+                                Button(L("다시 검색", "Retry")) { run() }.buttonStyle(.bordered)
+                            }
+                        }
+                        .frame(maxWidth: .infinity).padding(.top, 60)
                     }
                 }
                 Color.clear.frame(height: 80)

@@ -189,6 +189,7 @@ out.save(ignore_discard=True, ignore_expires=True)
             if fromBrowser { try await exportBrowserCookies() }
             recommended = try await fetch(":ytrec", limit: 40)
             history = try await fetch(":ythistory", limit: 40)
+            Task { await syncResume() }
             liked = try await fetch("https://www.youtube.com/playlist?list=LL", limit: 200)
             playlists = (try? await fetchPlaylists()) ?? playlists
             lastFetch = Date()
@@ -285,12 +286,36 @@ out.save(ignore_discard=True, ignore_expires=True)
         await InnerTube.markWatched(videoID: t.id, cookies: cookieValues)
     }
 
-    /// 시청 기록만 새로 받기
-    func refreshHistory() async {
-        guard connected, !loading else { return }
+    @ObservationIgnored private var lastHistory = Date.distantPast
+    /// 새로 받은 시청 기록을 보관함 '최근 재생'에 합치는 함수 (앱이 정해 준다)
+    @ObservationIgnored var onHistory: (([Track]) -> Void)?
+
+    /// 시청 기록만 새로 받기. minGap 안에 이미 받았으면 건너뛴다 (브라우저에서 방금 본 영상이 바로 보이도록 화면을 열 때마다 부른다)
+    func refreshHistory(minGap: TimeInterval = 0) async {
+        guard connected, !loading, Date().timeIntervalSince(lastHistory) >= minGap else { return }
         loading = true
         defer { loading = false }
-        if let h = try? await fetch(":ythistory", limit: 100), !h.isEmpty { history = h; save() }
+        lastHistory = Date()
+        // 브라우저 로그인 쿠키는 가끔 바뀐다 → 30분 넘게 묵었으면 다시 읽어 온다
+        if fromBrowser,
+           let m = (try? FileManager.default.attributesOfItem(atPath: Self.cookieFile.path))?[.modificationDate] as? Date,
+           Date().timeIntervalSince(m) > 1800 { try? await exportBrowserCookies() }
+        if let h = try? await fetch(":ythistory", limit: 100), !h.isEmpty { history = h; save(); onHistory?(h) }
+        await syncResume()
+    }
+
+    /// 유튜브 앱·브라우저에서 보던 지점을 가져와 이어 보기에 합친다
+    func syncResume() async {
+        guard connected else { return }
+        let pct = await InnerTube.historyResume(cookies: cookieValues)
+        let durations = Dictionary(history.compactMap { t in t.duration.map { (t.id, $0) } }, uniquingKeysWith: { a, _ in a })
+        VideoResume.mergeRemote(pct, durations: durations)
+    }
+
+    /// Haru 에서 본 지점을 내 계정에 알리기
+    func reportPosition(_ id: String, _ time: Double, _ duration: Double) async {
+        guard connected else { return }
+        await InnerTube.reportPosition(videoID: id, position: time, duration: duration, cookies: cookieValues)
     }
 
     // MARK: 좋아요 → 내 유튜브 계정에 반영

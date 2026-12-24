@@ -49,18 +49,30 @@ struct ChannelAvatar: View {
     let name: String
     var url: URL? = nil
     var size: CGFloat = 36
+    @State private var found: URL?
     var body: some View {
+        let shown = url ?? found ?? YTMeta.avatarByName[name]
         let h = Double(name.unicodeScalars.reduce(0) { ($0 &* 31 &+ Int($1.value)) & 0xFFFF } % 360) / 360
         Circle().fill(Color(hue: h, saturation: 0.55, brightness: 0.7))
             .overlay(Text(String(name.trimmingCharacters(in: .whitespaces).prefix(1)).uppercased())
                 .font(.system(size: size * 0.45, weight: .semibold)).foregroundStyle(.white))
             .overlay {
                 // 프로필 사진은 주소의 크기(=s88)를 화면에 맞게 키워 받는다
-                let big = url.flatMap { URL(string: $0.absoluteString.replacingOccurrences(of: #"=s\d+"#, with: "=s\(Int(size * 3))", options: .regularExpression)) }
+                let big = shown.flatMap { URL(string: $0.absoluteString.replacingOccurrences(of: #"=s\d+"#, with: "=s\(Int(size * 3))", options: .regularExpression)) }
                 if let big { AsyncImage(url: big) { i in i.resizable().scaledToFill() } placeholder: { Color.clear } }
             }
             .frame(width: size, height: size)
             .clipShape(Circle())
+            .task(id: name) {
+                // 사진 주소를 모르면(기록·좋아요 목록 등) 채널 이름으로 검색해서 찾는다
+                let key = name.trimmingCharacters(in: .whitespaces)
+                guard url == nil, !key.isEmpty, !YTMeta.avatarMissing.contains(key), !YTMeta.avatarBusy.contains(key) else { return }
+                YTMeta.avatarBusy.insert(key)
+                defer { YTMeta.avatarBusy.remove(key) }
+                let hits = await YTAPI.searchAll(key).channels
+                let hit = hits.first(where: { $0.name == key }) ?? hits.first(where: { $0.name.lowercased().contains(key.lowercased()) })
+                if let a = hit?.avatar { YTMeta.avatarByName[key] = a; found = a } else { YTMeta.avatarMissing.insert(key) }
+            }
     }
 }
 
@@ -138,6 +150,8 @@ struct VideoThumb: View {
 
 /// 피드 한 칸 (유튜브 홈처럼). 채널 사진을 누르면 채널로.
 struct VideoCard: View {
+    @Environment(Player.self) private var player
+    @Environment(Store.self) private var store
     let track: Track
     var showAvatar = true
     let onTap: () -> Void
@@ -160,7 +174,26 @@ struct VideoCard: View {
                 .contentShape(Rectangle())
                 .onTapGesture(perform: onTap)
                 Spacer(minLength: 0)
-                Image(systemName: "ellipsis").rotationEffect(.degrees(90)).font(.system(size: 14)).foregroundStyle(.white).padding(.top, 2)
+                Menu {
+                    Button { player.addToQueue(track) } label: { Label(L("대기열에 추가", "Add to Queue"), systemImage: "text.badge.plus") }
+                    Button { player.play([track], at: 0, context: "YouTube") } label: { Label(L("음악으로 듣기", "Listen as Music"), systemImage: "music.note") }
+                    Button { store.toggleFavorite(track) } label: {
+                        Label(store.isFavorite(track) ? L("좋아요 취소", "Remove Like") : L("좋아요", "Like"), systemImage: store.isFavorite(track) ? "hand.thumbsup.fill" : "hand.thumbsup")
+                    }
+                    let d = Downloads.shared
+                    Button { if !d.has(track, .video) { d.download(track, .video) } } label: {
+                        Label(d.has(track, .video) ? L("저장됨", "Saved") : L("동영상 저장", "Save Video"), systemImage: d.has(track, .video) ? "checkmark.circle" : "arrow.down.to.line")
+                    }
+                    Button { if !d.has(track, .audio) { d.download(track, .audio) } } label: {
+                        Label(d.has(track, .audio) ? L("노래 저장됨", "Song Saved") : L("노래 저장", "Save Song"), systemImage: d.has(track, .audio) ? "checkmark.circle" : "arrow.down.circle")
+                    }
+                    ShareLink(item: URL(string: track.watchURL)!) { Label(L("공유", "Share"), systemImage: "arrowshape.turn.up.right") }
+                    if let onChannel { Button(action: onChannel) { Label(L("채널로 이동", "Go to Channel"), systemImage: "person.crop.circle") } }
+                } label: {
+                    Image(systemName: "ellipsis").rotationEffect(.degrees(90)).font(.system(size: 16, weight: .semibold)).foregroundStyle(.white)
+                        .frame(width: 40, height: 40).contentShape(Rectangle())
+                }
+                .padding(.top, -8).padding(.trailing, -8)
             }
             .padding(.horizontal, 12).padding(.top, 12).padding(.bottom, 22)
         }
@@ -218,7 +251,8 @@ struct VideoGrid<Content: View>: View {
     }
 }
 
-struct WatchItem: Identifiable { let id = UUID(); let track: Track; let list: [Track] }
+/// series = 재생목록에서 연 것: 한 편이 끝나면 다음 편으로
+struct WatchItem: Identifiable { let id = UUID(); let track: Track; let list: [Track]; var series = false }
 
 /// 유튜브 탭
 struct YouTubeHome: View {
@@ -262,8 +296,9 @@ struct YouTubeFeed: View {
     let onChannel: (Track) -> Void
     @State private var chip = 0
     @State private var shorts = false
+    @State private var pinned: [Int: [Track]] = [:]
 
-    private let chips = [L("전체", "All"), "Shorts", L("음악", "Music"), L("시청 기록", "History"), L("좋아요 표시한 동영상", "Liked Videos"), L("재생목록", "Playlists"), L("오프라인 저장", "Downloads")]
+    private let chips = [L("전체", "All"), "Shorts", L("음악", "Music"), L("시청 기록", "History"), L("좋아요 표시한 동영상", "Liked Videos"), L("재생목록", "Playlists"), L("오프라인 저장", "Downloads"), "먹방", "윤가놈", "근가놈"]
 
     private var feed: [Track] {
         switch chip {
@@ -272,6 +307,7 @@ struct YouTubeFeed: View {
         case 3: return (store.ytHistory + store.videoRecent).uniquedByID()
         case 4: return store.ytLiked
         case 6: return Downloads.shared.videos
+        case 7, 8, 9: return pinned[chip] ?? []
         default: return (store.ytFresh + store.ytRecommended + store.ytHistory.prefix(20)).uniquedByID()
         }
     }
@@ -304,6 +340,7 @@ struct YouTubeFeed: View {
                     }
                 }
             } else {
+                if chip == 6 { DownloadingRows(kind: .video) }
                 let f = feed
                 // 폰은 2개, 아이패드는 6개(2·3칸에 딱 맞게) 뒤에 쇼츠 줄
                 let head = chip == 0 ? (UIDevice.current.userInterfaceIdiom == .pad ? 6 : 2) : f.count
@@ -321,7 +358,19 @@ struct YouTubeFeed: View {
             Color.clear.frame(height: 80)
         }
         .fullScreenCover(isPresented: $shorts) { ShortsView() }
-        .task(id: chip) { if chip == 3 { await store.refreshHistory() } }
+        .task(id: chip) {
+            if chip == 3 { await store.refreshHistory() }
+            guard (7...9).contains(chip), pinned[chip] == nil else { return }
+            var v: [Track] = []
+            if chip == 7 { v = await YouTubeSearch.search("먹방") }
+            else { let c = PinnedChannels.list[chip - 8]; v = await PinnedChannels.videos(c.id, name: c.name) }
+            if !v.isEmpty { pinned[chip] = v }
+        }
+        // 컴퓨터 브라우저에서 본 영상이 바로 시청 기록에 오도록: 화면을 열 때, 앱으로 돌아올 때마다 (1분 안엔 건너뜀)
+        .task { await store.refreshHistory(minGap: 60) }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+            Task { await store.refreshHistory(minGap: 60) }
+        }
     }
 }
 
@@ -437,6 +486,18 @@ final class VideoModel {
     var views: Int?
     var uploaded: String?
     var description = ""
+    /// 설명에서 읽은 챕터 · 스폰서 구간 건너뛰기
+    var chapters: [Chapter] = []
+    let sb = SBSkipper()
+    var skipNote: (seg: SBSegment, from: Double, id: UUID)?
+    var dislikes: Int?
+    var betterTitle: String?
+    var currentChapter: Chapter? { Chapters.current(chapters, at: time).map { chapters[$0] } }
+    func undoSkip() {
+        guard let n = skipNote else { return }
+        sb.ignore(n.seg); skipNote = nil
+        seek(n.from)
+    }
     var failed = false
     var loading = false
     var time: Double = 0
@@ -465,6 +526,7 @@ final class VideoModel {
     /// 지금 실제로 나오는 화질
     var currentHeight: Int?
     @ObservationIgnored private var obs: Any?
+    @ObservationIgnored private var stall: StallWatch?
     @ObservationIgnored private var awake: NSKeyValueObservation?
     @ObservationIgnored private var videoID: String?
     /// 닫힌 영상. 불러오던 작업이 나중에 끝나도 재생하지 않는다
@@ -513,6 +575,11 @@ final class VideoModel {
         NotificationCenter.default.addObserver(forName: InnerTube.networkChanged, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { _ = Task { await self?.reconnect() } }
         }
+        stall = StallWatch(av) { [weak self] in
+            guard let self, !self.webMode else { return }
+            Diag.log("video stall → 스트림 새로 받기")
+            Task { await self.reconnect(play: true) }
+        }
         av.appliesMediaSelectionCriteriaAutomatically = false   // 음성·자막은 applyTracks 로 고른다
         obs = av.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { [weak self] t in
             MainActor.assumeIsolated {
@@ -520,6 +587,15 @@ final class VideoModel {
                 self.time = t.seconds.isFinite ? t.seconds : 0
                 if let d = self.av.currentItem?.duration.seconds, d.isFinite { self.duration = d }
                 self.playing = self.av.timeControlStatus != .paused
+                if self.playing, !self.webMode, let s = self.sb.check(self.time) {
+                    let id = UUID()
+                    self.skipNote = (s, s.start, id)
+                    self.seek(s.end)
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(6))
+                        if self.skipNote?.id == id { self.skipNote = nil }
+                    }
+                }
                 if let h = self.av.currentItem?.presentationSize.height, h > 0 { self.currentHeight = Int(h.rounded()) }
                 if self.playing, Date().timeIntervalSince(self.lastSave) > 3 { self.lastSave = Date(); self.saveResume() }
                 VideoRemote.update(self)
@@ -542,18 +618,38 @@ final class VideoModel {
 
     /// 보던 위치·재생 상태를 지키며 화질 바꾸기
     private func applyQuality() async {
-        guard let u = hls, av.currentItem != nil else { return }
+        guard var u = hls, let old = av.currentItem else { return }
         let id = videoID, want = maxHeight
-        let item = await makeItem(u)
-        guard !closed, videoID == id, maxHeight == want else { return }
         let pos = av.currentTime()
         let resume = av.timeControlStatus != .paused
-        av.replaceCurrentItem(with: item)
-        currentHeight = nil
-        await av.seek(to: pos, toleranceBefore: .zero, toleranceAfter: .zero)
-        guard !closed, videoID == id, resume else { return }
-        av.play()
-        if speed != 1 { av.rate = speed }
+        loading = true
+        defer { if videoID == id { loading = false } }
+        // 10초 안에 안 열리면 주소를 새로 받아 한 번 더, 그래도 안 되면 원래 화질로 되돌린다
+        let tol = CMTime(seconds: 1, preferredTimescale: 600)
+        for attempt in 0..<2 {
+            let item = await makeItem(u)
+            guard !closed, videoID == id, maxHeight == want else { return }
+            av.replaceCurrentItem(with: item)
+            currentHeight = nil
+            av.seek(to: pos, toleranceBefore: tol, toleranceAfter: tol) { _ in }
+            var ok = false
+            for _ in 0..<40 {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !closed, videoID == id, maxHeight == want, av.currentItem === item else { return }
+                if item.status == .readyToPlay { ok = true; break }
+                if item.status == .failed { break }
+            }
+            if ok {
+                if resume { av.play(); if speed != 1 { av.rate = speed } }
+                return
+            }
+            Diag.log("quality change not ready → attempt \(attempt + 1) \(Diag.describe(item.error))")
+            if attempt == 0, let vid = id, let root = await InnerTube.player(videoID: vid, needHLS: true), let nu = InnerTube.videoURL(root) { u = nu; hls = nu } else { break }
+        }
+        guard !closed, videoID == id, maxHeight == want else { return }
+        av.replaceCurrentItem(with: old)
+        await av.seek(to: pos, toleranceBefore: tol, toleranceAfter: tol)
+        if resume { av.play(); if speed != 1 { av.rate = speed } }
     }
 
     /// 마스터 재생목록에서 화질 목록 읽기
@@ -574,6 +670,14 @@ final class VideoModel {
         av.replaceCurrentItem(with: nil)
         stopWeb()
         hls = nil
+        chapters = []; skipNote = nil; sb.prepare(t.id)
+        dislikes = nil; betterTitle = nil
+        Task {
+            let v = await YTExtras.votes(t.id)
+            if videoID == t.id { dislikes = v?.dislikes }
+            let b = await YTExtras.betterTitle(t.id)
+            if videoID == t.id { betterTitle = b }
+        }
         views = nil; description = ""; audioTracks = []; subtitles = []; failed = false; loading = true; time = 0; duration = t.duration ?? 0
         Task {
             if let local = Downloads.shared.localURL(t.id, .video) {
@@ -586,24 +690,55 @@ final class VideoModel {
                 loading = false
                 return
             }
-            guard let root = await InnerTube.player(videoID: t.id, needHLS: true),
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let gotRoot = await InnerTube.player(videoID: t.id, needHLS: true)
+            Diag.log("video player() \(String(format: "%.2f", CFAbsoluteTimeGetCurrent() - t0))s \(t.id) status=\((gotRoot?["playabilityStatus"] as? [String: Any])?["status"] as? String ?? "nil") reason=\(InnerTube.lastReason ?? "-")")
+            guard let root = gotRoot,
                   let u = InnerTube.videoURL(root) else {
                 guard !closed, videoID == t.id else { return }
+                Diag.log("video FAILED no stream url refused=\(InnerTube.refused)")
                 if InnerTube.refused { startWeb(t.id) } else { failed = true; loading = false }
                 return
             }
             guard !closed, videoID == t.id else { return }
             let d = root["videoDetails"] as? [String: Any]
             views = (d?["viewCount"] as? String).flatMap(Int.init)
-            uploaded = await InnerTube.uploadText(videoID: t.id)
+            Task { let up = await InnerTube.uploadText(videoID: t.id); if videoID == t.id { uploaded = up } }   // 재생을 기다리게 하지 않는다
             description = d?["shortDescription"] as? String ?? ""
+            chapters = Chapters.parse(description)
             if let c = d?["channelId"] as? String { YTMeta.channelID[t.id] = c }
             guard !closed, videoID == t.id else { return }
+            Diag.log("video url kind=\(u.pathExtension == "m3u8" || u.absoluteString.contains("manifest") ? "HLS" : "progressive") host=\(u.host ?? "")")
             try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
             let item = await makeItem(u)
             guard !closed, videoID == t.id else { return }
             hls = u
+            if maxHeight == nil {
+                // 유튜브처럼 낮은 화질로 먼저 시작하고 재생이 자리 잡으면 화질을 올린다
+                item.preferredMaximumResolution = CGSize(width: 640, height: 360)
+                Task {
+                    for _ in 0..<60 {
+                        try? await Task.sleep(for: .milliseconds(250))
+                        guard av.currentItem === item else { return }
+                        if item.status == .readyToPlay, av.currentTime().seconds > 2 { break }
+                    }
+                    if av.currentItem === item, maxHeight == nil { item.preferredMaximumResolution = .zero }
+                }
+            }
             av.replaceCurrentItem(with: item)
+            Task {
+                var logged = false
+                for _ in 0..<160 {
+                    try? await Task.sleep(for: .milliseconds(250))
+                    guard videoID == t.id, av.currentItem === item else { return }
+                    if let ev = item.accessLog()?.events.last, !logged, ev.numberOfBytesTransferred > 0 {
+                        logged = true
+                        Diag.log("first bytes +\(String(format: "%.2f", CFAbsoluteTimeGetCurrent() - t0))s startup=\(ev.startupTime)s bitrate=\(Int(ev.indicatedBitrate / 1000))k observed=\(Int(ev.observedBitrate / 1000))k uri=\(ev.uri?.suffix(60) ?? "")")
+                    }
+                    if item.status == .readyToPlay { Diag.log("video ready +\(String(format: "%.2f", CFAbsoluteTimeGetCurrent() - t0))s"); return }
+                    if item.status == .failed { Diag.log("video FAILED \(Diag.describe(item.error)) \(item.errorLog()?.events.last.map { "http=\($0.errorStatusCode) \($0.errorComment ?? "")" } ?? "")"); return }
+                }
+            }
             if let p = VideoResume.position(t.id) {
                 time = p
                 await av.seek(to: CMTime(seconds: p, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
@@ -651,10 +786,15 @@ struct YTPlayer: View {
     @State private var controls = true
     @State private var hideTask: Task<Void, Never>?
     @State private var scrub: Double?
+    @State private var grab = false
+    @State private var lastX: CGFloat = 0
+    @State private var lastChapter = -1
     /// 손을 떼거나 시스템이 손짓을 가로채면(제어센터) 저절로 0 으로 돌아온다
     @GestureState(resetTransaction: Transaction(animation: .spring(duration: 0.3))) private var drag: CGFloat = 0
     @State private var skipFlash: (left: Bool, n: Int, id: UUID)?
     @State private var showSettings = false
+    /// 길게 누르고 있는 동안 2배속 (손을 떼면 저절로 false)
+    @GestureState private var holding = false
 
     var body: some View {
         if model.webMode, let web = model.web { webBody(web) } else { nativeBody }
@@ -679,6 +819,19 @@ struct YTPlayer: View {
             Color.black
             VideoLayer(player: model.av, fill: false, autoPiP: !WatchState.shared.minimized)
             if model.loading { ProgressView().tint(.white).controlSize(.large) }
+            if let n = model.skipNote {
+                VStack {
+                    HStack(spacing: 10) {
+                        Text(L("\(n.seg.label) 구간을 건너뛰었어요", "Skipped a sponsor segment")).font(.system(size: 13, weight: .semibold))
+                        Button(L("되돌리기", "Undo")) { model.undoSkip() }.font(.system(size: 13, weight: .bold)).foregroundStyle(.yellow)
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12).padding(.vertical, 7)
+                    .background(.black.opacity(0.75), in: Capsule())
+                    .padding(.top, 56)
+                    Spacer()
+                }
+            }
             if model.failed { Text(L("이 영상은 재생할 수 없어요", "This video can't be played")).font(.footnote).foregroundStyle(.white) }
 
             GeometryReader { g in
@@ -696,6 +849,19 @@ struct YTPlayer: View {
                         }
                     }
                     .onTapGesture { withAnimation(.easeInOut(duration: 0.2)) { controls.toggle() }; scheduleHide() }
+                    .simultaneousGesture(
+                        LongPressGesture(minimumDuration: 0.4).sequenced(before: DragGesture(minimumDistance: 0))
+                            .updating($holding) { v, on, _ in if case .second = v { on = true } }
+                    )
+            }
+
+            if holding {
+                Label(L("2배속", "2x speed"), systemImage: "forward.fill")
+                    .font(.system(size: 13, weight: .semibold)).foregroundStyle(.white)
+                    .padding(.horizontal, 12).padding(.vertical, 6)
+                    .background(.black.opacity(0.6), in: Capsule())
+                    .frame(maxHeight: .infinity, alignment: .top).padding(.top, 10)
+                    .allowsHitTesting(false)
             }
 
             if let f = skipFlash {
@@ -744,6 +910,11 @@ struct YTPlayer: View {
                 }
         )
         .onAppear { scheduleHide() }
+        .onChange(of: holding) { _, on in
+            guard model.av.timeControlStatus != .paused else { return }
+            model.av.rate = on ? 2 : model.speed
+            if on { withAnimation { controls = false } }
+        }
         .sheet(isPresented: $showSettings, onDismiss: scheduleHide) { QualitySheet(model: model).presentationDetents([.medium, .large]) }
         .statusBarHidden(fullscreen)
         .persistentSystemOverlays(fullscreen ? .hidden : .automatic)
@@ -772,6 +943,9 @@ struct YTPlayer: View {
                 HStack(alignment: .center, spacing: 8) {
                     Text("\(formatTime(scrub ?? model.time)) / \(formatTime(model.duration))")
                         .font(.system(size: 12, weight: .medium)).monospacedDigit()
+                    if let c = Chapters.current(model.chapters, at: scrub ?? model.time).map({ model.chapters[$0] }) {
+                        Text("· \(c.title)").font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                    }
                     Spacer()
                     Button { setFull(!fullscreen) } label: {
                         Image(systemName: fullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
@@ -779,24 +953,67 @@ struct YTPlayer: View {
                     }
                 }
                 .padding(.horizontal, fullscreen ? 24 : 12)
+                // 진행 바: 유튜브 앱처럼 아무 데나 눌러도 이동하고, 끌면서 위로 올리면 정밀 이동.
                 GeometryReader { g in
+                    let thumbX = g.size.width * progress
                     ZStack(alignment: .leading) {
-                        Capsule().fill(.white.opacity(0.3)).frame(height: 3)
-                        Capsule().fill(Color.ytRed).frame(width: g.size.width * progress, height: 3)
-                        Circle().fill(Color.ytRed).frame(width: 13, height: 13).offset(x: g.size.width * progress - 6.5)
+                        Capsule().fill(.white.opacity(0.3)).frame(height: grab ? 5 : 3)
+                        Capsule().fill(Color.ytRed).frame(width: thumbX, height: grab ? 5 : 3)
+                        ForEach(model.chapters.dropFirst(), id: \.self) { c in
+                            Rectangle().fill(.black.opacity(0.75)).frame(width: 2, height: grab ? 5 : 3)
+                                .offset(x: g.size.width * CGFloat(c.start / max(model.duration, 1)) - 1)
+                        }
+                        Circle().fill(Color.ytRed).frame(width: grab ? 22 : 13, height: grab ? 22 : 13)
+                            .offset(x: thumbX - (grab ? 11 : 6.5))
                     }
                     .frame(maxHeight: .infinity)
                     .contentShape(Rectangle())
+                    .animation(.easeOut(duration: 0.12), value: grab)
+                    // 유튜브 앱처럼: 바 아무 데나 눌러도 그 위치로 가고, 끌면 따라간다.
+                    // 끌면서 손가락을 위로 올릴수록 천천히(정밀하게) 움직인다.
                     .gesture(DragGesture(minimumDistance: 0).onChanged { v in
-                        scrub = min(model.duration, max(0, Double(v.location.x / g.size.width) * model.duration)); hideTask?.cancel()
+                        let w = max(g.size.width, 1)
+                        if !grab {
+                            grab = true
+                            lastX = v.startLocation.x
+                            scrub = min(model.duration, max(0, Double(v.startLocation.x / w) * model.duration))
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        }
+                        hideTask?.cancel()
+                        let up = max(0, -v.translation.height)
+                        let slow: Double = up < 50 ? 1 : up < 120 ? 0.5 : up < 200 ? 0.25 : 0.1
+                        let dx = v.location.x - lastX
+                        lastX = v.location.x
+                        if slow == 1, up < 50, let s0 = scrub, abs(v.location.x / w * CGFloat(model.duration) - CGFloat(s0)) > 0 {
+                            // 평소엔 손가락 위치 그대로
+                            scrub = min(model.duration, max(0, Double(v.location.x / w) * model.duration))
+                        } else if let s0 = scrub {
+                            scrub = min(model.duration, max(0, s0 + Double(dx / w) * model.duration * slow))
+                        }
+                        // 챕터 경계를 지날 때 가볍게 톡
+                        if let t = scrub, let c = Chapters.current(model.chapters, at: t), c != lastChapter {
+                            if lastChapter >= 0 { UISelectionFeedbackGenerator().selectionChanged() }
+                            lastChapter = c
+                        }
                     }.onEnded { _ in
-                        if let s = scrub { model.seek(s) }
-                        scrub = nil; scheduleHide()
+                        if grab, let s = scrub { model.seek(s) }
+                        grab = false; scrub = nil; lastChapter = -1; scheduleHide()
                     })
                 }
-                .frame(height: 20)
-                .padding(.horizontal, fullscreen ? 24 : 12)
-                .padding(.bottom, fullscreen ? 18 : 2)
+                .frame(height: 52)
+                .padding(.horizontal, fullscreen ? 36 : 16)
+                .padding(.bottom, fullscreen ? 34 : 14)
+            }
+            if grab, let t = scrub {
+                VStack(spacing: 6) {
+                    Text(formatTime(t)).font(.system(size: 34, weight: .semibold)).monospacedDigit()
+                    if let c = Chapters.current(model.chapters, at: t).map({ model.chapters[$0] }) {
+                        Text(c.title).font(.system(size: 14, weight: .medium)).lineLimit(1)
+                    }
+                    Text(L("위로 올리면 더 정밀하게", "Slide up for finer control")).font(.system(size: 11)).opacity(0.7)
+                }
+                .shadow(radius: 6)
+                .allowsHitTesting(false)
             }
             HStack(spacing: 56) {
                 Button { model.seek(model.time - 5); scheduleHide() } label: { Image(systemName: "gobackward.5").font(.system(size: 26)) }
@@ -806,6 +1023,7 @@ struct YTPlayer: View {
                 }
                 Button { model.seek(model.time + 5); scheduleHide() } label: { Image(systemName: "goforward.5").font(.system(size: 26)) }
             }
+            .opacity(grab ? 0 : 1)
         }
         .buttonStyle(.plain)
         .foregroundStyle(.white)
@@ -838,16 +1056,49 @@ final class WatchState {
     var title = ""
     var channel = ""
     func open(_ w: WatchItem) {
+        // 재생목록에서 보던 영상이면 그 재생목록을 이어서 (시청 기록 등에서 눌렀을 때)
+        if !w.series, let lid = VideoPlaylists.listID(for: w.track.id) {
+            Task {
+                let l = await ChannelAPI.playlist(lid)
+                if l.contains(where: { $0.id == w.track.id }) { open(WatchItem(track: w.track, list: l, series: true)) }
+                else { open(WatchItem(track: w.track, list: w.list, series: true)) }
+            }
+            return
+        }
         if item != nil { model.saveResume() }
         model.shutDown()
         model = VideoModel()
+        persist(w)
         title = w.track.title; channel = w.track.channel ?? w.track.artist
         withAnimation(.spring(duration: 0.35)) { item = w; minimized = false }
         VideoRemote.sync()
     }
     func minimize() { withAnimation(.spring(duration: 0.35)) { minimized = true } }
     func expand() { withAnimation(.spring(duration: 0.35)) { minimized = false } }
-    func close() { model.saveResume(); model.shutDown(); withAnimation(.spring(duration: 0.3)) { item = nil; minimized = false }; VideoRemote.sync() }
+    // MARK: 앱을 껐다 켜도 보던 영상 화면으로 돌아오기
+    private struct Saved: Codable { var track: Track; var list: [Track]; var series: Bool }
+    private static let savedKey = "lastWatchItem"
+    @ObservationIgnored private var restored = false
+    private func persist(_ w: WatchItem) {
+        let s = Saved(track: w.track, list: Array(w.list.prefix(30)), series: w.series)
+        if let d = try? JSONEncoder().encode(s) { UserDefaults.standard.set(d, forKey: Self.savedKey) }
+    }
+    /// 마지막으로 보던 영상을 작은 창으로 다시 띄운다 (소리는 멈춘 채로, 위치는 이어 보기 기록에서)
+    func restoreLast() {
+        guard !restored, item == nil, let d = UserDefaults.standard.data(forKey: Self.savedKey),
+              let s = try? JSONDecoder().decode(Saved.self, from: d) else { return }
+        restored = true
+        open(WatchItem(track: s.track, list: s.list, series: s.series))
+        minimized = true
+        Task { @MainActor in
+            // 영상이 열려서 재생이 시작되면 바로 멈춘다 (켜자마자 소리가 나지 않게)
+            for _ in 0..<80 {
+                try? await Task.sleep(for: .milliseconds(250))
+                if model.playing { model.pause(); break }
+            }
+        }
+    }
+    func close() { UserDefaults.standard.removeObject(forKey: Self.savedKey); model.saveResume(); model.shutDown(); withAnimation(.spring(duration: 0.3)) { item = nil; minimized = false }; VideoRemote.sync() }
 }
 
 extension View {
@@ -965,9 +1216,11 @@ struct VideoWatchView: View {
     @State private var relatedNext: String?
     private let model: VideoModel
     @State private var showDesc = false
+    @State private var showChapters = false
     @State private var info = YTWatchInfo()
     @State private var firstComment: YTComment?
     @State private var showComments = false
+    @State private var origTitle: [String: String] = [:]
     @State private var fullscreen = false
     @State private var channel: String?
     /// 처음 영상을 이미 불렀는지. 채널 화면에서 돌아올 때도 onAppear 가 다시 온다
@@ -991,10 +1244,33 @@ struct VideoWatchView: View {
                 .ignoresSafeArea(.all)
                 .background(Color.black.ignoresSafeArea())
             } else {
-                VStack(spacing: 0) {
-                    YTPlayer(model: model, fullscreen: $fullscreen, onClose: close)
-                        .aspectRatio(16 / 9, contentMode: .fit)
-                    details(t)
+                GeometryReader { g in
+                    if UIDevice.current.userInterfaceIdiom == .pad, g.size.width > g.size.height {
+                        // 아이패드 가로: 왼쪽에 영상+정보, 오른쪽에 관련 영상(댓글을 열면 그 자리에 댓글)
+                        HStack(spacing: 0) {
+                            VStack(spacing: 0) {
+                                YTPlayer(model: model, fullscreen: $fullscreen, onClose: close)
+                                    .aspectRatio(16 / 9, contentMode: .fit)
+                                details(t, showRelated: false)
+                            }
+                            .frame(width: g.size.width * 0.68)
+                            Group {
+                                if showComments {
+                                    CommentsPanel(videoID: t.id, countText: info.commentCount, onClose: { withAnimation(.snappy) { showComments = false } })
+                                } else { relatedColumn(t) }
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                    } else {
+                        VStack(spacing: 0) {
+                            YTPlayer(model: model, fullscreen: $fullscreen, onClose: close)
+                                .aspectRatio(16 / 9, contentMode: .fit)
+                            if showComments {
+                                // 시트로 덮지 않고 영상 아래 칸에서만 열어서 영상이 계속 보인다
+                                CommentsPanel(videoID: t.id, countText: info.commentCount, onClose: { withAnimation(.snappy) { showComments = false } })
+                            } else { details(t) }
+                        }
+                    }
                 }
             }
         }
@@ -1006,7 +1282,18 @@ struct VideoWatchView: View {
         .navigationDestination(item: $channel) { id in
             ChannelView(channelID: id, onPlay: { n, l in channel = nil; list = l; switchTo(n) })
         }
-        .sheet(isPresented: $showComments) { CommentsSheet(videoID: t.id, countText: info.commentCount) }
+        .onReceive(NotificationCenter.default.publisher(for: AVPlayerItem.didPlayToEndTimeNotification)) { note in
+            guard WatchState.shared.item?.series == true, (note.object as? AVPlayerItem) === model.av.currentItem,
+                  let i = list.firstIndex(where: { $0.id == (current ?? start).id }), i + 1 < list.count else { return }
+            // 정말 끝까지 봤을 때만 (불러오다 끝났다고 알리는 경우엔 건너뛰지 않는다)
+            let at = model.av.currentTime().seconds, total = model.av.currentItem?.duration.seconds ?? 0
+            guard at > 5, !total.isFinite || at >= total - 5 else { return }
+            switchTo(list[i + 1])
+        }
+        .environment(\.openURL, OpenURLAction { url in
+            if let s = Timestamps.seconds(from: url) { model.seek(s); return .handled }
+            return .systemAction
+        })
         .task(id: t.id) {
             related = []; relatedNext = nil
             let r = await YTAPI.related(t.id)
@@ -1043,13 +1330,14 @@ struct VideoWatchView: View {
         WatchState.shared.minimize()
     }
 
-    private func details(_ t: Track) -> some View {
+    private func details(_ t: Track, showRelated: Bool = true) -> some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(t.title).font(.system(size: 18, weight: .bold)).lineLimit(showDesc ? nil : 2)
+                    Text(model.betterTitle ?? origTitle[t.id] ?? t.title).font(.system(size: 18, weight: .bold)).lineLimit(showDesc ? nil : 2)
                     HStack(spacing: 4) {
                         if let v = model.views { Text(L("조회수 \(koreanCount(v))회", "\(koreanCount(v)) views")) }
+                        if let d = model.dislikes { Text("· 👎 \(YTExtras.compact(d))") }
                         if let u = model.uploaded { Text(u.components(separatedBy: " · ").first ?? u) } else if let m = YTMeta.line[t.id], let time = m.components(separatedBy: " · ").last, !time.contains("조회수"), !time.contains("views") { Text(time) }
                         Text(L("...더보기", "...more")).fontWeight(.semibold).foregroundStyle(.white)
                     }
@@ -1116,23 +1404,91 @@ struct VideoWatchView: View {
                 .buttonStyle(.plain)
                 .padding(.horizontal, 12).padding(.bottom, 12)
 
+                if !model.chapters.isEmpty {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Button { withAnimation(.snappy) { showChapters.toggle() } } label: {
+                            HStack {
+                                Image(systemName: "list.bullet.indent")
+                                Text(L("챕터", "Chapters")).font(.system(size: 14, weight: .semibold))
+                                Text(model.currentChapter?.title ?? "").font(.system(size: 13)).foregroundStyle(Color.ytGray).lineLimit(1)
+                                Spacer()
+                                Image(systemName: showChapters ? "chevron.up" : "chevron.down").font(.system(size: 12)).foregroundStyle(Color.ytGray)
+                            }
+                            .padding(12).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        if showChapters {
+                            ForEach(Array(model.chapters.enumerated()), id: \.offset) { i, c in
+                                Button { model.seek(c.start) } label: {
+                                    HStack(spacing: 10) {
+                                        Text(formatTime(c.start)).font(.system(size: 12, weight: .semibold)).monospacedDigit().foregroundStyle(Color.ytRed).frame(width: 52, alignment: .leading)
+                                        Text(c.title).font(.system(size: 14, weight: Chapters.current(model.chapters, at: model.time) == i ? .bold : .regular)).lineLimit(2).multilineTextAlignment(.leading)
+                                        Spacer()
+                                    }
+                                    .padding(.horizontal, 12).padding(.vertical, 8).contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    .background(Color.ytChip, in: RoundedRectangle(cornerRadius: 12))
+                    .padding(.horizontal, 12).padding(.bottom, 12)
+                }
+
                 if showDesc, !model.description.isEmpty {
-                    Text(model.description).font(.system(size: 13)).foregroundStyle(.white.opacity(0.9))
+                    Text(Timestamps.link(model.description)).font(.system(size: 13)).foregroundStyle(.white.opacity(0.9))
                         .padding(12).frame(maxWidth: .infinity, alignment: .leading)
                         .background(Color.ytChip, in: RoundedRectangle(cornerRadius: 12))
                         .padding(.horizontal, 12).padding(.bottom, 12)
                 }
 
-                VideoGrid {
-                    // 관련 영상을 못 받으면 들어온 목록이라도 보여 준다
-                    ForEach(related.isEmpty ? list.filter { $0.id != t.id } : related) { n in
-                        VideoCard(track: n, onTap: { switchTo(n) }, onChannel: { openChannel(n) })
+                if showRelated {
+                    VideoGrid {
+                        // 관련 영상을 못 받으면 들어온 목록이라도 보여 준다
+                        ForEach(related.isEmpty ? list.filter { $0.id != t.id } : related) { n in
+                            VideoCard(track: n, onTap: { switchTo(n) }, onChannel: { openChannel(n) })
+                        }
                     }
+                    if relatedNext != nil, !related.isEmpty {
+                        ProgressView().frame(maxWidth: .infinity).padding().id(related.count).task { await moreRelated(t.id) }
+                    }
+                }
+            }
+        }
+        .task(id: t.id) {
+            if origTitle[t.id] == nil, let o = await InnerTube.originalTitle(videoID: t.id) { origTitle[t.id] = o }
+        }
+    }
+
+    /// 아이패드 가로 오른쪽 칸: 유튜브 앱처럼 작은 썸네일 + 제목 목록
+    private func relatedColumn(_ t: Track) -> some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 12) {
+                ForEach(related.isEmpty ? list.filter { $0.id != t.id } : related) { n in
+                    HStack(alignment: .top, spacing: 10) {
+                        AsyncImage(url: n.fallbackThumbnailURL) { i in i.resizable().scaledToFill() } placeholder: { Color.ytChip }
+                            .frame(width: 168, height: 94).clipShape(RoundedRectangle(cornerRadius: 8))
+                            .overlay(alignment: .bottomTrailing) {
+                                if let d = n.duration, d > 0 {
+                                    Text(formatTime(d)).font(.system(size: 11, weight: .semibold)).padding(.horizontal, 4).padding(.vertical, 1)
+                                        .background(.black.opacity(0.8), in: RoundedRectangle(cornerRadius: 4)).padding(4)
+                                }
+                            }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(n.title).font(.system(size: 14, weight: .medium)).lineLimit(3).multilineTextAlignment(.leading)
+                            Text([n.channel ?? n.artist, YTMeta.line[n.id]].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
+                                .font(.system(size: 12)).foregroundStyle(Color.ytGray).lineLimit(2)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture { switchTo(n) }
                 }
                 if relatedNext != nil, !related.isEmpty {
                     ProgressView().frame(maxWidth: .infinity).padding().id(related.count).task { await moreRelated(t.id) }
                 }
             }
+            .padding(.horizontal, 12).padding(.top, 12).padding(.bottom, 80)
         }
     }
 

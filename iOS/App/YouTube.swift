@@ -8,6 +8,9 @@ enum YouTubeSearch {
         return URLSession(configuration: c)
     }()
 
+    /// 마지막 검색이 실패한 이유 (결과가 없는 것과 연결 실패를 구분해서 보여 주려고)
+    nonisolated(unsafe) static var lastError: String?
+
     static func search(_ q: String) async -> [Track] {
         let body: [String: Any] = [
             "context": ["client": ["clientName": "WEB", "clientVersion": "2.20251201.01.00", "hl": ytHL, "gl": "KR"]],
@@ -18,8 +21,22 @@ enum YouTubeSearch {
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 26_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
-        guard let (d, _) = try? await session.data(for: req),
-              let root = try? JSONSerialization.jsonObject(with: d) else { return [] }
+        let data: Data, resp: URLResponse
+        do { (data, resp) = try await session.data(for: req) }
+        catch {
+            lastError = (error as NSError).code == NSURLErrorNotConnectedToInternet
+                ? L("인터넷에 연결돼 있지 않아요", "No internet connection")
+                : L("유튜브에 연결할 수 없어요 (\((error as NSError).code)). VPN이 켜져 있는지 확인해 주세요", "Can't reach YouTube (\((error as NSError).code)). Check your VPN")
+            return []
+        }
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard status == 200, let root = try? JSONSerialization.jsonObject(with: data) else {
+            lastError = L("유튜브가 응답을 거절했어요 (HTTP \(status)). 잠시 뒤 다시 시도하거나 VPN 지역을 바꿔 보세요", "YouTube refused the request (HTTP \(status)). Try again or change VPN region")
+            return []
+        }
+        lastError = nil
+        let d = data
+        _ = d
         var out: [Track] = []
         func text(_ o: Any?) -> String {
             guard let o = o as? [String: Any] else { return "" }
@@ -67,6 +84,8 @@ enum YouTubeSearch {
                 each(r["fixedColumns"] ?? [], "runs") { length = (($0 as? [[String: Any]])?.first?["text"] as? String) ?? "" }
                 let d = parseLength(length)
                 guard let t = cols.first, flatText(t).contains(core) else { return }
+                let junk = #"(?i)\binst\.?(?:\)|\]|$|\s)|\(inst|\[inst|instrumental|karaoke|\bcover\b|커버|반주|노래방|off vocal|\bmr\b"#
+                if t.range(of: junk, options: .regularExpression) != nil, title.range(of: junk, options: .regularExpression) == nil { return }
                 if let want = duration { guard let d, abs(d - want) <= 8 else { return } } else { guard flatText(t) == core else { return } }
                 hit = Track(id: id, title: t, artist: name, duration: d, channel: "\(name) - Topic")
             }
@@ -133,7 +152,7 @@ enum YouTubeSearch {
             func kana(_ x: String) -> Bool { x.unicodeScalars.contains { (0x3040...0x30FF).contains($0.value) } }
             if kana(c.title), !kana(title) { s -= 5 }
             // 노래방·커버 음원 ("TAXI (By Jo Yuri)", "(Melody Karaoke Version)")
-            let karaoke = #"(?i)\(by |\(originally|karaoke|originally perf|made famous|in the style of|tribute to|instrumental|\bmr\b|melody ver|반주|노래방|male key|female key"#
+            let karaoke = #"(?i)\(by |\(originally|karaoke|originally perf|made famous|in the style of|tribute to|instrumental|\binst\.?(?:\)|\]|$|\s)|\(inst|\[inst|\bmr\b|melody ver|반주|무반주|노래방|male key|female key|music box|오르골|lullaby|\bcover\b|커버|off vocal|カラオケ|オフボーカル|backing track|piano ver|nightcore|8d audio|연주곡"#
             if c.title.range(of: karaoke, options: .regularExpression) != nil, title.range(of: karaoke, options: .regularExpression) == nil { s -= 30 }   // 일본 노래면 후보가 다 가나라 순위가 안 바뀐다
             return s
         }

@@ -43,6 +43,9 @@ struct ContentView: View {
     @State private var path: [Route] = []
     @State private var forward: [Route] = []     // ⌥→ 로 다시 갈 페이지
     @State private var keyMonitor: Any?
+    @State private var keyUpMonitor: Any?
+    @State private var spaceDownAt = Date.distantPast
+    @State private var spaceHeld = false
     @State private var clickMonitor: Any?
     @State private var showLyrics = false
     /// 영상 전체 화면에서 c 로 띄우는 대기열
@@ -74,18 +77,33 @@ struct ContentView: View {
         case "l": player.seek(to: min(max(player.duration - 0.5, 0), player.currentTime + 10))
         case "m": player.muted.toggle()
         case "c":
-            // 영상: 노래 목록(대기열) / 노래 재생 화면: 가사 패널 / 그 밖: 오른쪽 가사 창  (자막은 ⇧C)
-            if player.videoFullscreen { withAnimation(.snappy) { fsQueue.toggle() } }
-            else if player.mode == .video {
-                if !showNowPlaying { withAnimation(.spring(duration: 0.45)) { showNowPlaying = true } }
-                player.queueToggleRequest += 1
-            }
+            // 영상: 영상 위 자막 켜기/끄기 (유튜브와 같게) / 노래 재생 화면: 가사 패널 / 그 밖: 오른쪽 가사 창
+            if player.mode == .video { player.toggleCaptions() }
             else if showNowPlaying {
                 withAnimation(.snappy) { player.sidePanel = player.sidePanel == .lyrics ? .upNext : .lyrics }
             } else { showLyrics.toggle() }
+        case "[": player.stepSpeed(-1)
+        case "]": player.stepSpeed(1)
+        case "-", "=", "+":
+            // 자막 크기 줄이기/키우기
+            guard player.mode == .video else { return false }
+            let d = UserDefaults.standard
+            let now = d.object(forKey: "captionScale") as? Double ?? 1
+            let next = now + (ch == "-" ? -0.1 : 0.1)
+            d.set(min(2.5, max(0.5, (next * 10).rounded() / 10)), forKey: "captionScale")
+        case "i" where PiPWindow.shared.isShown:
+            // PIP 가 떠 있을 때 i: Haru 재생 화면으로 돌아온다
+            PiPWindow.shared.onReturn?()
         case "i":
-            // 영상 전체 화면에서 i: 전체 화면을 풀고 재생 화면으로
-            if player.videoFullscreen { player.toggleVideoFullscreen(); showNowPlaying = true }
+            // 영상 전체 화면에서 i: 전체 화면을 풀고 바로 PIP 로 (뒤에 유튜브 목록이 보여서 다른 영상을 고를 수 있다)
+            if player.videoFullscreen {
+                player.toggleVideoFullscreen()
+                showNowPlaying = false
+                pipDismissed = false
+                if selection != .youtube { selection = .youtube }
+                installPiPHandlers()
+                if player.mode == .video, player.current != nil { PiPWindow.shared.show(player) }
+            }
             else { withAnimation(.spring(duration: 0.45)) { showNowPlaying.toggle() } }
         case "p":
             // 영상 PIP 켜기/끄기
@@ -95,7 +113,7 @@ struct ContentView: View {
                 else { pipDismissed = false; withAnimation(.spring(duration: 0.45)) { showNowPlaying = false } }
             } else { return false }
         case "t" where showNowPlaying:
-            // 재생 화면에서 t: 지금 재생목록(다음 트랙) 패널 열기/닫기 — 셔플 중에도 뭐가 나오는지 바로 보인다
+            // 재생 화면에서 t: 지금 재생목록(다음 영상) 패널 열기/닫기 — 셔플 중에도 뭐가 나오는지 바로 보인다
             player.queueToggleRequest += 1
         case "t":
             // 가사 번역 줄 보이기/숨기기
@@ -116,6 +134,7 @@ struct ContentView: View {
     static let latinKey: [UInt16: String] = [
         49: " ", 17: "t", 40: "k", 38: "j", 37: "l", 46: "m", 8: "c", 3: "f", 45: "n", 35: "p",
         34: "i", 29: "0", 18: "1", 19: "2", 20: "3", 21: "4", 23: "5", 22: "6", 26: "7", 28: "8", 25: "9",
+        27: "-", 24: "=", 78: "-", 69: "+", 33: "[", 30: "]",
     ]
 
     /// ←/→ 5초 이동, ⌥←/⌥→ 페이지 뒤로/앞으로, ⌥↑/⌥↓ 음량
@@ -135,6 +154,12 @@ struct ContentView: View {
             }
             return e
         }
+        keyUpMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyUp) { e in
+            guard e.keyCode == 49, spaceHeld else { return e }
+            spaceHeld = false
+            if player.boosting { player.endBoost() } else if player.current != nil { player.togglePlay() }
+            return nil
+        }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
             // 글자 입력 중(검색창 등)에는 건드리지 않는다
             // 재생 화면(영상 포함)이 떠 있으면 검색창은 가려져 있으니 글자 입력으로 보지 않는다
@@ -142,15 +167,30 @@ struct ContentView: View {
             let mods = e.modifierFlags.intersection([.command, .option, .control, .shift])
             // 한글 입력 상태면 c→ㅊ, f→ㄹ 처럼 글자가 바뀌므로 물리 키 위치로 판단한다
             let key = Self.latinKey[e.keyCode] ?? (e.charactersIgnoringModifiers ?? "").lowercased()
+            // 스페이스: 짧게 누르면 재생·정지, 길게 누르면 2배속(떼면 원래대로)
+            if e.keyCode == 49, mods.isEmpty, player.current != nil {
+                if e.isARepeat {
+                    if Date().timeIntervalSince(spaceDownAt) > 0.35 { player.beginBoost() }
+                } else {
+                    spaceDownAt = Date()
+                    spaceHeld = true
+                }
+                return nil
+            }
             switch (e.keyCode, mods) {
             // 유튜브식 단축키 (글자 키)
             case (_, []) where handleLetter(key): return nil
+            case (24, .shift) where handleLetter("+"): return nil   // ⇧= 는 + 
             case (47, .shift): player.next(); return nil       // ⇧. = > 다음 곡 (키 위치라 한글 입력 중에도 된다)
             case (_, .shift) where key == "c" && player.mode == .video: player.toggleCaptions(); return nil
             case (43, .shift): player.previous(); return nil   // ⇧, = < 이전 곡
             // ⌃⌘F: 한글 입력 상태면 F가 'ㄹ'로 들어와 메뉴 단축키가 안 먹어서 키 위치로 직접 처리
             case (3, [.control, .command]):
                 if player.videoFullscreen { player.toggleVideoFullscreen() } else { e.window?.toggleFullScreen(nil) }
+                return nil
+            case (40, .command):   // ⌘K: 검색으로
+                showNowPlaying = false
+                withAnimation { selection = .search }
                 return nil
             case (15, .command) where player.current != nil: player.reloadCurrent(); return nil   // ⌘R: 지금 곡·영상 새로고침해서 다시 재생
             case (53, []) where player.videoFullscreen: player.toggleVideoFullscreen(); return nil   // Esc
@@ -186,28 +226,20 @@ struct ContentView: View {
         Group {
             if player.videoFullscreen && player.mode == .video {
                 // 영상 전체 화면: 창 안의 다른 UI 없이 영상만 화면 가득
-                VideoStage(theater: .constant(true), fullscreen: true)
-                    .ignoresSafeArea()
-                    .background(Color.black)
-                    .overlay(alignment: .trailing) {
-                        if fsQueue {
-                            VStack(alignment: .leading, spacing: 8) {
-                                HStack {
-                                    Text("다음 트랙").font(.title3.bold())
-                                    Spacer()
-                                    Button { withAnimation(.snappy) { fsQueue = false } } label: { Image(systemName: "xmark") }
-                                        .buttonStyle(.plain).help("닫기 (C)")
-                                }
-                                .padding(.horizontal, 16).padding(.top, 16)
-                                QueueView()
-                            }
-                            .frame(width: 400)
+                // 대기열은 영상을 덮지 않고 옆에 붙는다 (재생바·버튼이 가려지지 않게)
+                HStack(spacing: 0) {
+                    VideoStage(theater: .constant(true), fullscreen: true)
+                    if fsQueue {
+                        QueueView(title: "다음 영상") { withAnimation(.snappy) { fsQueue = false } }
+                            .frame(width: 380)
                             .frame(maxHeight: .infinity)
                             .background(.ultraThinMaterial)
                             .environment(\.colorScheme, .dark)
-                            .transition(.move(edge: .trailing).combined(with: .opacity))
-                        }
+                            .transition(.move(edge: .trailing))
                     }
+                }
+                .ignoresSafeArea()
+                .background(Color.black)
             } else {
                 mainUI
             }
@@ -378,7 +410,19 @@ struct ContentView: View {
         }
     }
 
-    private func nav(_ r: Route) {
+    private func nav(_ route: Route) {
+        var r = route
+        // 유튜브 영상을 보다가 올린 사람을 누르면 음악 아티스트 화면이 아니라 유튜브 채널 화면으로
+        if player.videoSession, let c = player.current {
+            let name: String? = switch r {
+            case .artistName(let n): n
+            case .artist(let a): a.name
+            default: nil
+            }
+            if let name, c.artist.localizedCaseInsensitiveContains(name) || (c.channel ?? "").localizedCaseInsensitiveContains(name) {
+                r = .channel(name: c.channel ?? name, videoID: c.id)
+            }
+        }
         if case .album(let al) = r { ArtworkLoader.shared.register(al, force: true) }
         showNowPlaying = false
         forward = []; path.append(r)
@@ -390,6 +434,8 @@ struct ContentView: View {
         case .artistName(let n): ArtistView(artist: nil, name: n)
         case .mix(let m): MixView(mix: m)
         case .album(let al): AlbumView(album: al)
+        case .channel(let n, let id): ChannelPage(name: n, videoID: id)
+        case .ytPlaylist(let id, let title): YTPlaylistPage(id: id, title: title)
         case .favorites:
             TrackListView(title: "좋아요 표시한 곡", symbol: "heart.fill", tracks: library.favorites, empty: "하트를 누른 곡이 여기에 모여요.")
         }
@@ -885,6 +931,9 @@ struct TrackRow: View {
 // MARK: 대기열
 
 struct QueueView: View {
+    var title = "재생 대기열"
+    /// 있으면 제목 옆에 닫기 버튼
+    var onClose: (() -> Void)? = nil
     @Environment(Player.self) private var player
 
     var body: some View {
@@ -892,7 +941,13 @@ struct QueueView: View {
             ContentUnavailableView("대기열이 비어 있어요", systemImage: "list.bullet")
         } else {
             List {
-                Text("재생 대기열").font(.system(size: 30, weight: .bold))
+                HStack {
+                    Text(title).font(.system(size: 30, weight: .bold))
+                    Spacer()
+                    if let onClose {
+                        Button(action: onClose) { Image(systemName: "xmark").font(.title3) }.buttonStyle(.plain).help("닫기 (C)")
+                    }
+                }
                     .padding(.top, 18).padding(.bottom, 8).padding(.horizontal, 8)
                     .listRowSeparator(.hidden).listRowBackground(Color.clear)
                 ForEach(Array(player.queue.enumerated()), id: \.offset) { i, t in

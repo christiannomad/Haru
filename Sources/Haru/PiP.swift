@@ -2,6 +2,11 @@ import AppKit
 import AVFoundation
 import SwiftUI
 
+/// 눌렀을 때 키 입력을 받을 수 있는 PIP 창 (i = Haru 로 돌아가기). 다른 앱을 앞에서 밀어내지는 않는다.
+private final class KeyPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+}
+
 /// 영상 화면을 벗어나도 영상이 계속 보이는 떠 있는 작은 창 (웨일 PIP처럼 원하는 곳에 두고 크기 조절)
 @MainActor
 final class PiPWindow {
@@ -15,7 +20,7 @@ final class PiPWindow {
 
     func show(_ player: Player) {
         if panel == nil {
-            let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 480, height: 270),
+            let p = KeyPanel(contentRect: NSRect(x: 0, y: 0, width: 480, height: 270),
                             styleMask: [.borderless, .resizable, .nonactivatingPanel, .utilityWindow],
                             backing: .buffered, defer: false)
             p.level = .floating
@@ -66,6 +71,7 @@ struct PiPContent: View {
     @Environment(Player.self) private var player
     @State private var hover = false
     @State private var pinchBase: CGFloat?
+    @AppStorage("captionScale") private var captionScale = 1.0
     private var currentWidth: CGFloat { PiPWindow.shared.currentWidth }
     private var subtitleText: String? {
         if let c = player.currentCaption, !c.isEmpty { return c }
@@ -88,7 +94,7 @@ struct PiPContent: View {
                 VStack {
                     Spacer()
                     Text(line)
-                        .font(.system(size: max(11, currentWidth * 0.04), weight: .medium))
+                        .font(.system(size: max(11, currentWidth * 0.04) * captionScale, weight: .medium))
                         .foregroundStyle(.white).multilineTextAlignment(.center).lineLimit(3)
                         .padding(.horizontal, 8).padding(.vertical, 3)
                         .background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 4))

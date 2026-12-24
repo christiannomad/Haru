@@ -9,6 +9,8 @@ struct YouTubeView: View {
     @Environment(Library.self) private var library
     @State private var query = ""
     @State private var lastQuery = ""
+    @State private var searchNext: String?
+    @State private var loadingMore = false
     @State private var results: [Track] = []
     @State private var loading = false
     @State private var error: String?
@@ -21,10 +23,11 @@ struct YouTubeView: View {
 
     /// 유튜브 사이트처럼 위쪽 칩으로 고르는 목록
     enum Chip: String, CaseIterable, Identifiable {
-        case all = "전체", recommended = "추천", history = "시청 기록", liked = "좋아요 표시한 동영상", playlists = "재생목록", local = "이 앱에서 본 영상"
+        case all = "전체", recommended = "추천", history = "시청 기록", liked = "좋아요 표시한 동영상", playlists = "재생목록", local = "이 앱에서 본 영상", mukbang = "먹방", yoon = "윤가놈", geun = "근가놈"
         var id: String { rawValue }
     }
     @State private var chip: Chip = .all
+    @State private var pinned: [String: [Track]] = [:]
     @State private var mixSeed = UInt64.random(in: 1...UInt64.max)
     /// 시스템 밝기에 따라 바뀌는 색 (어두울 때 / 밝을 때)
     static func dyn(_ dark: CGFloat, _ light: CGFloat) -> Color {
@@ -40,11 +43,17 @@ struct YouTubeView: View {
         case .all:
             // 열 때마다 다른 순서가 되도록 (화면이 다시 그려질 때는 그대로)
             var g = SeededGen(seed: mixSeed)
-            return (account.recommended + account.liked.shuffled(using: &g).prefix(12) + library.videoRecent.prefix(12)).uniquedByIDMac().shuffled(using: &g)
+            // 시청 기록의 최근 것은 맨 위에 (브라우저에서 방금 본 영상)
+            // 추천은 내가 실제로 보는 채널(시청 기록·좋아요·이 앱에서 본 영상)의 영상만. 관련 없는 영상은 뺀다.
+            let known = Set((account.history + account.liked + library.videoRecent).compactMap { $0.channel ?? $0.artist })
+            let mine = account.recommended.filter { known.contains($0.channel ?? $0.artist) }
+            let rest = (mine + account.liked.shuffled(using: &g).prefix(12) + library.videoRecent.prefix(12)).shuffled(using: &g)
+            return (account.history.prefix(8) + rest).uniquedByIDMac()
         case .recommended: return account.recommended
         case .history: return (account.history + library.videoRecent).uniquedByIDMac()
         case .liked: return account.liked
         case .local: return library.videoRecent
+        case .mukbang, .yoon, .geun: return pinned[chip.rawValue] ?? []
         case .playlists: return playlistItems
         }
     }
@@ -68,8 +77,11 @@ struct YouTubeView: View {
                         ForEach(Array(results.enumerated()), id: \.element.id) { i, t in
                             VideoCard(track: t) { player.playVideos(results, startAt: i) }
                                 .contextMenu { videoMenu(t, list: results, i: i) }
+                                // 끝에서 몇 번째 카드가 보이면 다음 쪽을 더 받는다
+                                .onAppear { if i >= results.count - 6 { Task { await loadMoreResults() } } }
                         }
                     }
+                    if loadingMore { ProgressView().controlSize(.small).frame(maxWidth: .infinity).padding(.vertical, 12) }
                 } else {
                     if !account.connected || account.error != nil { accountBar }
                     if chip == .playlists && openPlaylist == nil {
@@ -87,7 +99,16 @@ struct YouTubeView: View {
                         }
                         LazyVGrid(columns: columns, alignment: .leading, spacing: 34) {
                             ForEach(Array(f.enumerated()), id: \.element.id) { i, t in
-                                VideoCard(track: t) { player.playVideos(f, startAt: i) }
+                                VideoCard(track: t) {
+                                    // 재생목록에서 보던 영상이면 그 재생목록을 이어서 재생
+                                    if let lid = VideoPlaylists.listID(for: t.id) {
+                                        Task {
+                                            let l = await ChannelAPI.playlist(lid)
+                                            if let k = l.firstIndex(where: { $0.id == t.id }) { player.playVideos(l, startAt: k) }
+                                            else { player.playVideos(f, startAt: i) }
+                                        }
+                                    } else { player.playVideos(f, startAt: i) }
+                                }
                                     .contextMenu {
                                         videoMenu(t, list: f, i: i)
                                         if chip == .local {
@@ -113,7 +134,25 @@ struct YouTubeView: View {
             }
         }
         .task { await account.refresh(); await account.refreshHome() }
-        .task(id: chip) { if chip == .history { await account.refreshHistory() } }
+        .task(id: chip) {
+            if chip == .history { await account.refreshHistory() }
+            let key = chip.rawValue
+            guard [Chip.mukbang, .yoon, .geun].contains(chip), pinned[key] == nil else { return }
+            var v: [Track] = []
+            if chip == .mukbang {
+                v = await YTWeb.videos("먹방")
+                if v.isEmpty { v = (try? await YTDLP.search("먹방")) ?? [] }
+            } else if let c = PinnedChannels.list.first(where: { $0.name == key }) {
+                v = await PinnedChannels.videos(c.id, name: c.name)
+            }
+            if !v.isEmpty { pinned[key] = v }
+        }
+        // 브라우저에서 본 영상이 바로 시청 기록에 오도록: 화면을 열 때, 앱으로 돌아올 때마다 (1분 안엔 건너뜀)
+        .onAppear { mixSeed = UInt64.random(in: 1...UInt64.max) }   // 들어올 때마다 다른 순서
+        .task { await account.refreshHistory(minGap: 60) }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            Task { await account.refreshHistory(minGap: 60) }
+        }
         // 화면이 열릴 때 검색창이 키보드를 가져가지 않게 (스페이스 = 재생/일시정지)
         .onAppear { DispatchQueue.main.async { NSApp.keyWindow?.makeFirstResponder(nil) } }
         .task(id: query) {
@@ -378,6 +417,18 @@ struct YouTubeView: View {
         }
     }
 
+    private func loadMoreResults() async {
+        guard let token = searchNext, !loadingMore else { return }
+        loadingMore = true
+        defer { loadingMore = false }
+        let q = lastQuery
+        let (more, next) = await YTWeb.videoPage(query: q, token: token)
+        guard q == lastQuery else { return }
+        let have = Set(results.map(\.id))
+        results += more.filter { !have.contains($0.id) }
+        searchNext = more.isEmpty || next == token ? nil : next
+    }
+
     private func run(force: Bool) async {
         let q = query.trimmingCharacters(in: .whitespaces)
         if q.isEmpty { if !force { lastQuery = ""; results = [] }; return }
@@ -387,10 +438,11 @@ struct YouTubeView: View {
         error = nil
         defer { loading = false }
         do {
-            var found = await YTWeb.videos(q)
-            if found.isEmpty { found = try await YTDLP.search(q) }
+            var (found, next) = await YTWeb.videoPage(query: q, token: nil)
+            if found.isEmpty { found = try await YTDLP.search(q); next = nil }
             guard q == lastQuery else { return }
             results = found
+            searchNext = next
         } catch {
             guard q == lastQuery else { return }
             self.error = error.localizedDescription
@@ -400,29 +452,40 @@ struct YouTubeView: View {
 
 struct VideoCard: View {
     let track: Track
+    var opensChannel = true
     let action: () -> Void
+    @Environment(\.navigate) private var navigate
     @Environment(Player.self) private var player
     @State private var hover = false
     @State private var meta: String?
 
     var body: some View {
-        Button(action: action) {
-            VStack(alignment: .leading, spacing: 12) {
-                VideoThumbFramed(track: track, radius: hover ? 0 : 12)
-                HStack(alignment: .top, spacing: 12) {
-                    ChannelBadge(name: track.channel ?? track.artist, videoID: track.id, size: 36)
+        // 채널 동그라미는 따로 누를 수 있어야 해서 버튼을 나눈다
+        VStack(alignment: .leading, spacing: 12) {
+            Button(action: action) { VideoThumbFramed(track: track, radius: hover ? 0 : 12).contentShape(Rectangle()) }
+                .buttonStyle(.plain)
+            HStack(alignment: .top, spacing: 12) {
+                let channel = track.channel ?? track.artist
+                Button {
+                    if opensChannel, track.id.count == 11 { navigate(.channel(name: channel, videoID: track.id)) } else { action() }
+                } label: {
+                    ChannelBadge(name: channel, videoID: track.id, size: 36).contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help(opensChannel ? "\(cleanChannel(channel)) 채널 보기" : "재생")
+                Button(action: action) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(track.title).font(.system(size: 15, weight: .semibold)).lineLimit(2)
                             .multilineTextAlignment(.leading).foregroundStyle(Color.primary)
-                        Text(cleanChannel(track.channel ?? track.artist)).font(.system(size: 13)).foregroundStyle(Color.secondary).lineLimit(1)
+                        Text(cleanChannel(channel)).font(.system(size: 13)).foregroundStyle(Color.secondary).lineLimit(1)
                         if let m = meta { Text(m).font(.system(size: 13)).foregroundStyle(Color.secondary).lineLimit(1) }
                     }
-                    Spacer(minLength: 0)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
             }
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
         .onHover { hover = $0 }
         .animation(.easeOut(duration: 0.2), value: hover)
         .task(id: track.id) {
@@ -543,7 +606,17 @@ struct VideoThumb: View {
 }
 
 /// 영상을 다운로드 폴더에 저장하고, 끝나면 Finder 에서 보여 준다
+/// 받는 중인 영상 (진행률을 화면에 보여 주려고 관찰 가능하게)
+@MainActor @Observable final class VideoDownloadState {
+    struct Active: Identifiable { let id: String; let track: Track; var progress: Double }
+    var active: [Active] = []
+    /// 끝나거나 취소될 때마다 올라간다 (목록을 다시 읽으라는 신호)
+    var finished = 0
+    @ObservationIgnored var tasks: [String: Task<Void, Never>] = [:]
+}
+
 @MainActor enum VideoDownloads {
+    static let state = VideoDownloadState()
     static var busy: Set<String> = []
     struct Item: Identifiable { let id: String; let title: String; let url: URL; let date: Date; let size: Int }
 
@@ -565,10 +638,40 @@ struct VideoThumb: View {
     static func start(_ t: Track) {
         guard !busy.contains(t.id) else { return }
         busy.insert(t.id)
-        Task {
-            defer { busy.remove(t.id) }
-            if let u = try? await YTDLP.downloadVideo(for: t) { NSWorkspace.shared.activateFileViewerSelecting([u]) }
-            else { NSSound.beep() }
+        state.active.append(.init(id: t.id, track: t, progress: 0))
+        let id = t.id
+        state.tasks[id] = Task {
+            defer {
+                busy.remove(id)
+                state.active.removeAll { $0.id == id }
+                state.tasks[id] = nil
+                state.finished += 1
+            }
+            let report: @Sendable (Double) -> Void = { v in
+                Task { @MainActor in
+                    if let i = state.active.firstIndex(where: { $0.id == id }) { state.active[i].progress = v }
+                }
+            }
+            if let u = try? await YTDLP.downloadVideo(for: t, progress: report) {
+                if !Task.isCancelled { NSWorkspace.shared.activateFileViewerSelecting([u]) }
+            } else if !Task.isCancelled { NSSound.beep() }
+        }
+    }
+
+    /// 받는 중인 영상을 멈추고 받다 만 조각 파일을 지운다
+    static func cancel(_ id: String) {
+        state.tasks[id]?.cancel()
+        state.active.removeAll { $0.id == id }
+        let dir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
+        Task.detached {
+            try? await Task.sleep(for: .seconds(1))   // yt-dlp 가 끝난 뒤에 지운다
+            for u in (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [] {
+                let n = u.lastPathComponent
+                guard n.contains("[\(id)]") else { continue }
+                if n.hasSuffix(".part") || n.hasSuffix(".ytdl") || n.range(of: #"\.f\d+\."#, options: .regularExpression) != nil {
+                    try? FileManager.default.removeItem(at: u)
+                }
+            }
         }
     }
 }
@@ -588,7 +691,24 @@ struct DownloadedVideosView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 Text("다운로드한 영상").font(.system(size: 30, weight: .bold))
-                if items.isEmpty {
+                // 받는 중인 영상: 진행 막대 + 퍼센트 + 취소
+                ForEach(VideoDownloads.state.active) { a in
+                    HStack(spacing: 14) {
+                        VideoThumbFramed(track: a.track).frame(width: 160, height: 90).opacity(0.6)
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(a.track.title).font(.system(size: 14, weight: .semibold)).lineLimit(2)
+                            ProgressView(value: min(1, max(0, a.progress)))
+                            Text(a.progress < 0.01 ? "준비 중…" : "받는 중 \(Int(a.progress * 100))%")
+                                .font(.system(size: 12)).foregroundStyle(.secondary)
+                        }
+                        Button { VideoDownloads.cancel(a.id) } label: {
+                            Image(systemName: "xmark.circle.fill").font(.system(size: 20)).foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain).help("다운로드 취소")
+                    }
+                    .frame(maxWidth: 560, alignment: .leading)
+                }
+                if items.isEmpty, VideoDownloads.state.active.isEmpty {
                     Text("영상에서 오른쪽 클릭 → \"영상 다운로드\"로 받으면 여기에 모여요.")
                         .foregroundStyle(.secondary).frame(maxWidth: .infinity).padding(40)
                 }
@@ -621,6 +741,7 @@ struct DownloadedVideosView: View {
             .padding(.bottom, ContentView.barSpace)
         }
         .onAppear { reload() }
+        .onChange(of: VideoDownloads.state.finished) { _, _ in reload() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in reload() }
     }
 

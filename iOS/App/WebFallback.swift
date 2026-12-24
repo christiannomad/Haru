@@ -8,6 +8,10 @@ import WebKit
 
     let view: WKWebView
     var onState: ((State) -> Void)?
+    /// 잠금 화면에 보일 곡 정보 (노래를 틀 때만. 영상은 유튜브 것 그대로)
+    var info: (title: String, artist: String, art: String)?
+    /// 잠금 화면 버튼: play · pause · next · prev · seek
+    var onCommand: ((String, Double) -> Void)?
     /// 마지막 상태가 재생 중이었는지 (화면을 끄면 웹이 멈추므로 다시 틀 때 본다)
     private var playing = false
     private var started = false
@@ -21,7 +25,27 @@ import WebKit
     private static let script = """
     (function(){
       if (window.__mg) return;
-      var mg = window.__mg = { started: false, hold: false };
+      var mg = window.__mg = { started: false, hold: false, owned: false };
+      // 유튜브가 잠금 화면에 제 정보와 10초 버튼을 덮어쓰지 못하게 (노래일 때만)
+      try {
+        var ms = navigator.mediaSession, proto = Object.getPrototypeOf(ms);
+        var setAction = proto.setActionHandler.bind(ms), meta = Object.getOwnPropertyDescriptor(proto, 'metadata');
+        ms.setActionHandler = function(a, h){ if (!mg.owned) setAction(a, h); };
+        Object.defineProperty(ms, 'metadata', { configurable: true, get: function(){ return meta.get.call(ms); },
+          set: function(v){ if (!mg.owned) meta.set.call(ms, v); } });
+        mg.info = function(title, artist, art){
+          mg.owned = true;
+          meta.set.call(ms, new MediaMetadata({ title: title, artist: artist, artwork: art ? [{ src: art }] : [] }));
+          var send = function(c, at){ window.webkit.messageHandlers.mg.postMessage({ cmd: c, at: at || 0 }); };
+          setAction('play', function(){ send('play'); });
+          setAction('pause', function(){ send('pause'); });
+          setAction('nexttrack', function(){ send('next'); });
+          setAction('previoustrack', function(){ send('prev'); });
+          setAction('seekto', function(d){ send('seek', d.seekTime); });
+          setAction('seekbackward', null);
+          setAction('seekforward', null);
+        };
+      } catch (e) {}
       // 화면이 꺼지거나 앱을 나가도 웹이 스스로 멈추지 않게
       try {
         Object.defineProperty(document, 'hidden', { get: function(){ return false; } });
@@ -56,7 +80,7 @@ import WebKit
           if (mg.stuck % 8 === 0) v.currentTime = Math.max(v.currentTime, v.buffered.start(0)) + 0.1;
         }
         if (!v.paused && v.currentTime > 0) mg.started = true;
-        window.webkit.messageHandlers.mg.postMessage({ t: v.currentTime || 0, d: isFinite(v.duration) ? v.duration : 0, p: v.paused, e: v.ended && !ad, ad: ad, s: mg.started });
+        window.webkit.messageHandlers.mg.postMessage({ t: v.currentTime || 0, d: isFinite(v.duration) ? v.duration : 0, p: v.paused, e: v.ended && !ad, ad: ad, s: mg.started, m: mg.owned });
       }, 250);
     })();
     """
@@ -94,6 +118,11 @@ import WebKit
 
     func userContentController(_ c: WKUserContentController, didReceive m: WKScriptMessage) {
         guard let d = m.body as? [String: Any] else { return }
+        if let cmd = d["cmd"] as? String { onCommand?(cmd, d["at"] as? Double ?? 0); return }
+        if let info, d["m"] as? Bool == false,
+           let j = try? JSONSerialization.data(withJSONObject: [info.title, info.artist, info.art]) {
+            run("window.__mg&&window.__mg.info&&window.__mg.info(...\(String(decoding: j, as: UTF8.self)))")
+        }
         let s = State(time: d["t"] as? Double ?? 0, duration: d["d"] as? Double ?? 0, paused: d["p"] as? Bool ?? true,
                       ended: d["e"] as? Bool ?? false, ad: d["ad"] as? Bool ?? false, started: d["s"] as? Bool ?? false)
         // 화면을 끈 직후 웹이 잠깐 멈춘 것은 '내가 멈춤'으로 치지 않는다
@@ -131,7 +160,7 @@ import WebKit
     func pause() { playing = false; run("window.__mg&&(window.__mg.hold=true); var v=document.querySelector('video'); if(v) v.pause()") }
     func seek(_ t: Double) { run("var v=document.querySelector('video'); if(v) v.currentTime=\(max(0, t))") }
     func stop() {
-        onState = nil; playing = false; loads += 1
+        onState = nil; onCommand = nil; info = nil; playing = false; loads += 1
         view.stopLoading()
         view.loadHTMLString("", baseURL: nil)
         view.removeFromSuperview()

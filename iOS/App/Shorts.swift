@@ -3,16 +3,29 @@ import AVKit
 
 // MARK: 댓글
 
-struct CommentsSheet: View {
+/// 시트 대신 영상 아래(아이패드 가로는 오른쪽 칸)에 끼워 넣는 댓글 패널. 영상은 계속 보인다.
+struct CommentsPanel: View {
     let videoID: String
     var countText: String? = nil
+    var onClose: (() -> Void)? = nil
     @State private var items: [YTComment] = []
     @State private var next: String?
     @State private var loading = false
     @State private var started = false
 
     var body: some View {
-        NavigationStack {
+        VStack(spacing: 0) {
+            if let onClose {
+                HStack {
+                    Text(L("댓글", "Comments") + (countText.map { " \($0)" } ?? "")).font(.system(size: 16, weight: .bold))
+                    Spacer()
+                    Button(action: onClose) {
+                        Image(systemName: "xmark").font(.system(size: 14, weight: .semibold))
+                            .frame(width: 32, height: 32).background(Color.ytChip, in: Circle())
+                    }.buttonStyle(.plain)
+                }
+                .padding(.horizontal, 16).padding(.vertical, 10)
+            }
             List {
                 ForEach(items) { c in
                     CommentRow(c: c, expandable: true).listRowBackground(Color.clear).listRowSeparator(.hidden)
@@ -25,11 +38,7 @@ struct CommentsSheet: View {
             }
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
-            .navigationTitle(L("댓글", "Comments") + (countText.map { " \($0)" } ?? ""))
-            .navigationBarTitleDisplayMode(.inline)
         }
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
         .task {
             guard !started else { return }
             started = true; loading = true
@@ -47,6 +56,20 @@ struct CommentsSheet: View {
             items += c.filter { x in !items.contains { $0.id == x.id } }
             next = n; loading = false
         }
+    }
+}
+
+struct CommentsSheet: View {
+    let videoID: String
+    var countText: String? = nil
+    var body: some View {
+        NavigationStack {
+            CommentsPanel(videoID: videoID)
+                .navigationTitle(L("댓글", "Comments") + (countText.map { " \($0)" } ?? ""))
+                .navigationBarTitleDisplayMode(.inline)
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
     }
 }
 
@@ -79,7 +102,7 @@ struct CommentRow: View {
                 .frame(width: isReply ? 24 : 32, height: isReply ? 24 : 32).clipShape(Circle())
             VStack(alignment: .leading, spacing: 4) {
                 Text("\(c.author) · \(c.time)").font(.system(size: 12)).foregroundStyle(Color.ytGray)
-                Text(c.text).font(.system(size: 14)).lineLimit(lines)
+                Text(Timestamps.link(c.text)).font(.system(size: 14)).lineLimit(lines)
                 HStack(spacing: 18) {
                     Label(c.likes, systemImage: "hand.thumbsup")
                     Image(systemName: "hand.thumbsdown")
@@ -279,6 +302,8 @@ struct VideoLayer: UIViewRepresentable {
 @MainActor @Observable
 final class ShortsModel {
     var items: [YTShort] = []
+    /// 쇼츠 id → 원래 제목 (기기 언어로 번역된 제목 대신)
+    var titles: [String: String] = [:]
     var loading = false
     let av = AVPlayer()
     var currentID: String?
@@ -311,7 +336,8 @@ final class ShortsModel {
 
     func start(artists: [String]) {
         guard items.isEmpty else { return }
-        queries = (artists.prefix(8).map { "\($0) shorts" } + ["kpop shorts", "힙합 shorts", "음악 shorts"]).shuffled()
+        queries = artists.prefix(16).map { "\($0) shorts" }.shuffled()
+        if queries.isEmpty { queries = ["kpop shorts", "음악 shorts", "웃긴 shorts"] }
         more()
     }
 
@@ -336,8 +362,10 @@ final class ShortsModel {
         Task {
             let u: URL?
             if let c = urls[id] { u = c } else {
-                u = await InnerTube.player(videoID: id, needHLS: true).flatMap(InnerTube.videoURL)
+                let root = await InnerTube.player(videoID: id, needHLS: true)
+                u = root.flatMap(InnerTube.videoURL)
                 urls[id] = u
+                if let t = (root?["videoDetails"] as? [String: Any])?["title"] as? String, !t.isEmpty { titles[id] = t }
             }
             guard currentID == id, let u else { return }
             let hs = await InnerTube.heights(of: u)
@@ -414,7 +442,12 @@ struct ShortsView: View {
             if model.items.isEmpty, !seed.isEmpty { model.items = seed }
             // 주소를 받는 사이에 나갔다 돌아온 경우
             if model.currentID == nil, let f = model.items.first { model.show(f.id) }
-            model.start(artists: store.artists.map(\.name))
+            // 내가 보는 채널·유튜브 추천 채널 기준
+            var seen = Set<String>()
+            let chans = (store.ytHistory.prefix(40) + store.videoRecent.prefix(20) + store.ytLiked.prefix(20) + store.ytRecommended.prefix(30))
+                .map { ($0.channel ?? $0.artist).replacingOccurrences(of: " - Topic", with: "").trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty && seen.insert($0).inserted }
+            model.start(artists: Array(chans.prefix(24)).shuffled())
         }
         .onDisappear { model.stop() }
         // 음악이나 유튜브 영상을 틀면 쇼츠는 멈춘다
@@ -443,7 +476,7 @@ struct ShortsView: View {
             LinearGradient(colors: [.clear, .black.opacity(0.6)], startPoint: .center, endPoint: .bottom).allowsHitTesting(false)
             HStack(alignment: .bottom) {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text(s.title).font(.system(size: 15, weight: .medium)).lineLimit(3)
+                    Text(model.titles[s.id] ?? s.title).font(.system(size: 15, weight: .medium)).lineLimit(3)
                     Text(s.views).font(.system(size: 12)).foregroundStyle(.white.opacity(0.75))
                 }
                 Spacer(minLength: 20)

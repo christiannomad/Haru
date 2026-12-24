@@ -28,6 +28,7 @@ final class Player {
     var current: Track? { queue.indices.contains(index) ? queue[index] : nil }
 
     @ObservationIgnored let av = AVPlayer()
+    @ObservationIgnored private var eqObserver: NSKeyValueObservation?
     /// 유튜브가 거절해서 웹 플레이어로 트는 중
     @ObservationIgnored private var web: WebPlayer?
     @ObservationIgnored private var usingWeb = false
@@ -50,6 +51,12 @@ final class Player {
 
     init() {
         av.automaticallyWaitsToMinimizeStalling = false
+        eqObserver = av.observe(\.currentItem, options: [.new]) { p, _ in
+            MainActor.assumeIsolated { EQTap.attach(to: p.currentItem) }
+        }
+        NotificationCenter.default.addObserver(forName: .eqChanged, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { EQTap.attach(to: self?.av.currentItem) }
+        }
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
         av.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { [weak self] t in
             MainActor.assumeIsolated {
@@ -80,7 +87,13 @@ final class Player {
         setupRemote()
         InnerTube.prewarm()
         restoreSession()
+        stallWatch = StallWatch(av) { [weak self] in
+            guard let self, WatchState.shared.item == nil, !self.usingWeb else { return }
+            Diag.log("stall → 스트림 새로 받기")
+            self.reconnect()
+        }
     }
+    @ObservationIgnored private var stallWatch: StallWatch?
 
     // MARK: 세션 이어 듣기
 
@@ -94,7 +107,7 @@ final class Player {
     private func restoreSession() {
         guard let d = try? Data(contentsOf: sessionFile), let s = try? JSONDecoder().decode(Session.self, from: d),
               s.queue.indices.contains(s.index) else { return }
-        queue = s.queue; index = s.index; contextName = s.context ?? ""
+        queue = s.queue.map { Store.shared.fixes[$0.id] ?? $0 }; index = s.index; contextName = s.context ?? ""
         resumeTime = s.time; currentTime = s.time
         duration = current?.duration ?? 0
         fetchLyrics()
@@ -220,6 +233,9 @@ final class Player {
         duration = t.duration ?? 0
         lyrics = nil; translation = [:]
         updateNowPlaying()
+        let t0 = CFAbsoluteTimeGetCurrent()
+        func since() -> String { String(format: "+%.2fs", CFAbsoluteTimeGetCurrent() - t0) }
+        Diag.log("load \(t.id) \(t.title)")
         Task {
             // 받아 둔 곡이면 인터넷 없이 바로
             if let local = Downloads.shared.localURL(t.id, .audio) {
@@ -236,10 +252,15 @@ final class Player {
                 Store.shared.didPlay(queue[index]); updateNowPlaying(); saveSession(); prefetchNext(); extendQueueIfNeeded()
                 return
             }
-            guard var real = await Store.shared.resolve(t) else { return fail(token, L("이 곡의 음원을 찾지 못했어요", "Couldn't find audio for this song")) }
+            // 곡 찾기·공식 음원 확인과 동시에 주소부터 받아 둔다 (대부분 같은 영상이라 그대로 쓴다)
+            let early: Task<URL?, Never>? = (t.id.count == 11 && Downloads.shared.localURL(t.id, .audio) == nil) ? Task { await self.streamURL(t.id) } : nil
+            let tr = await Store.shared.resolve(t)
+            Diag.log("resolve \(since()) → \(tr?.id ?? "nil")")
+            guard var real = tr else { return fail(token, L("이 곡의 음원을 찾지 못했어요", "Couldn't find audio for this song")) }
             if !real.isArtTrack, Store.shared.swaps[real.id] == nil {
                 // 뮤비·무대 영상이면 공식 음원으로 (최대 3초만 기다림)
                 if let s = await withTimeout(3, { await Store.shared.officialSwap(for: real) }) ?? nil { real = s }
+                Diag.log("officialSwap \(since()) → \(real.id)")
             }
             guard token == loadToken else { return }
             if real.id != t.id || real.title != t.title {
@@ -249,7 +270,10 @@ final class Player {
             }
             fetchLyrics()
             var url = Downloads.shared.localURL(real.id, .audio)
-            if url == nil { url = await streamURL(real.id) }
+            if url == nil {
+                if real.id == t.id, let early { url = await early.value } else { early?.cancel(); url = await streamURL(real.id) }
+            }
+            Diag.log("streamURL \(since()) \(url?.host ?? "nil") reason=\(InnerTube.lastReason ?? "-")")
             guard token == loadToken else { return }
             guard let url else {
                 // 로그인돼 있으면 내 계정의 웹 플레이어로. InnerTube.refused 는 다음 곡 미리 받기가 동시에 덮어써서 믿지 않는다
@@ -264,6 +288,19 @@ final class Player {
             av.automaticallyWaitsToMinimizeStalling = !url.isFileURL
             av.replaceCurrentItem(with: item)
             if !url.isFileURL { guardStream(item, id: real.id, token: token) }
+            Task {
+                // 항목이 준비되거나 실패할 때까지 지켜보고 오류 코드를 남긴다
+                for _ in 0..<160 {
+                    try? await Task.sleep(for: .milliseconds(250))
+                    guard token == loadToken, av.currentItem === item else { return }
+                    if item.status == .readyToPlay { Diag.log("ready \(since())"); return }
+                    if item.status == .failed {
+                        Diag.log("FAILED \(since()) \(Diag.describe(item.error)) url=\(url.host ?? "") \(item.errorLog()?.events.last.map { "http=\($0.errorStatusCode) \($0.errorComment ?? "")" } ?? "")")
+                        return
+                    }
+                }
+                Diag.log("not ready after 40s")
+            }
             loadedID = real.id
             if let r = resumeTime, r > 1 {
                 await av.seek(to: CMTime(seconds: r, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
@@ -342,6 +379,20 @@ final class Player {
             if Date().timeIntervalSince(lastSave) > 5 { saveSession() }
             if s.ended { ended = true; next(auto: true) }
         }
+        if let t = current {
+            w.info = (t.title, t.artist, Store.shared.artURL(t, large: true).absoluteString)
+        }
+        w.onCommand = { [weak self] cmd, at in
+            guard let self, token == loadToken else { return }
+            switch cmd {
+            case "play": if !isPlaying { togglePlay() }
+            case "pause": if isPlaying { togglePlay() }
+            case "next": next()
+            case "prev": previous()
+            case "seek": seek(at)
+            default: break
+            }
+        }
         w.attachHidden()
         w.load(id, at: from)
         Task {
@@ -356,6 +407,7 @@ final class Player {
 
     private func fail(_ token: Int, _ msg: String) {
         guard token == loadToken else { return }
+        Diag.log("fail: \(msg)")
         isLoading = false; error = msg
         // 못 찾은 곡은 건너뛴다
         Task { try? await Task.sleep(for: .seconds(1.5)); if token == loadToken, queue.count > 1 { next() } }
@@ -418,12 +470,23 @@ final class Player {
 
     // MARK: 가사
 
+    func reloadLyrics() {
+        lyrics = nil; translation = [:]
+        fetchLyrics()
+    }
+
     private func fetchLyrics() {
         guard let t = current, !t.id.hasPrefix("sp:") else { return }
         let token = loadToken
         lyricsLoading = true
         Task {
-            let r = await Lyrics.fetch(for: t)
+            var r = await Lyrics.fetch(for: t)
+            // VPN 이 잠깐 느리면 있는 가사도 빈손으로 온다 → 두 번 더 찾아 본다
+            for wait in [2, 6] where r.synced.isEmpty && r.plain == nil {
+                try? await Task.sleep(for: .seconds(wait))
+                guard token == loadToken, current?.id == t.id else { return }
+                r = await Lyrics.fetch(for: t)
+            }
             guard token == loadToken, current?.id == t.id else { return }
             lyrics = r; lyricsLoading = false
             guard !r.synced.isEmpty else { return }

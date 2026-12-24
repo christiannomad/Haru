@@ -109,8 +109,14 @@ extension AudioMeter {
         pts[k] = peak
         loudest = max(loudest, abs(peak))
     }
-    wavePeak = max(loudest, wavePeak * 0.97, 0.03)
-    for k in 0..<64 { pts[k] = copysignf(powf(min(1, abs(pts[k]) / wavePeak), 1.3), pts[k]) }
+    // 모양은 이번 묶음 안에서 가장 큰 값을 기준으로 잡고(그대로 유지), 크기는 실제 음량(dB)에 비례하게 곱한다.
+    // 예전에는 최근 최대치로 나눠서 조용한 부분도 비슷한 크기로 잔잔하게만 움직였다.
+    var sumSq: Float = 0
+    for i in 0..<n { sumSq += samples[i] * samples[i] }
+    let rmsDB = 20 * log10f(max(sqrtf(sumSq / Float(n)), 1e-5))
+    let env = min(1, max(0.04, (rmsDB + 40) / 26))
+    let shapePeak = max(loudest, 0.003)
+    for k in 0..<64 { pts[k] = copysignf(powf(min(1, abs(pts[k]) / shapePeak), 1.3) * env, pts[k]) }
     updateWave(pts)
     }
 }

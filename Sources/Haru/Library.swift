@@ -119,6 +119,23 @@ final class Library {
         plays[t.id, default: 0] += 1
         if recent.count > 200 { recent.removeLast(recent.count - 200) }
         save()
+        // 노래도 내 유튜브 시청 기록에 남겨서 다른 기기(아이폰·아이패드)에서 보이게
+        Task { await YouTubeAccount.shared.markWatched(t) }
+    }
+
+    /// 다른 기기에서 들은 노래를 최근 재생 맨 앞에 합친다
+    func mergeRemoteRecent(_ remote: [Track]) {
+        let known = Set(recent.map(\.id))
+        var fresh: [Track] = []
+        for t in remote {
+            if known.contains(t.id) { break }
+            if Self.isVideoNotSong(t) || t.id.count != 11 { continue }
+            fresh.append(t)
+        }
+        guard !fresh.isEmpty else { return }
+        recent = fresh + recent
+        if recent.count > 200 { recent.removeLast(recent.count - 200) }
+        save()
     }
 
     /// 노래가 아니라 일반 유튜브 영상으로 보이는지 (공식 음원은 절대 아님)

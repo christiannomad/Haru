@@ -49,6 +49,14 @@ enum YTAccount {
         await InnerTube.markWatched(videoID: id, cookies: Dictionary(jar.map { ($0.name, $0.value) }, uniquingKeysWith: { a, _ in a }))
     }
 
+    /// 여기서 본 지점을 내 계정에 알리기 (유튜브 앱·브라우저에서 이어 볼 수 있게)
+    static func reportPosition(_ id: String, _ time: Double, _ duration: Double) async {
+        guard loggedIn else { return }
+        let jar = await cookies()
+        await InnerTube.reportPosition(videoID: id, position: time, duration: duration,
+                                       cookies: Dictionary(jar.map { ($0.name, $0.value) }, uniquingKeysWith: { a, _ in a }))
+    }
+
     /// 시청 기록만 새로 받기 (다른 기기에서 본 것)
     static func history() async -> [Track]? { await pages("FEhistory", limit: 200)?.tracks }
 
@@ -103,12 +111,19 @@ enum YTAccount {
         var tracks: [Track] = [], lists: [YTPlaylist] = []
         var root: [String: Any]? = first
         var rounds = 0
+        var percents: [String: Double] = [:]
         while let r = root, rounds < 15 {
             rounds += 1
+            if browseID == "FEhistory" { percents.merge(InnerTube.resumePercents(in: r)) { a, _ in a } }
             var next: String?
             parse(r, &tracks, &lists, &next)
             guard tracks.count < limit, let n = next else { break }
             root = await post(["continuation": n])
+        }
+        if browseID == "FEhistory" {
+            // 유튜브 앱·브라우저에서 보던 지점을 이어 보기에 합친다
+            let durations = Dictionary(tracks.compactMap { t in t.duration.map { (t.id, $0) } }, uniquingKeysWith: { a, _ in a })
+            VideoResume.mergeRemote(percents, durations: durations)
         }
         var seen = Set<String>(), seenL = Set<String>()
         return (Array(tracks.filter { seen.insert($0.id).inserted }.prefix(limit)), lists.filter { seenL.insert($0.id).inserted })

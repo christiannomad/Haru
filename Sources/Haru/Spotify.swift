@@ -85,6 +85,8 @@ final class SpotifyAccount {
         if let d = try? Data(contentsOf: matchFile), let m = try? JSONDecoder().decode([String: Track].self, from: d) {
             let fix = AppPaths.matchFixes
             matches = m.mapValues { fix[$0.id] ?? $0 }
+            // 영어 버전 음원으로 잘못 맞춰진 곡은 기억에서 지워 다시 찾게 한다
+            matches = matches.filter { !["70F5Bq8kPLg"].contains($0.value.id) }
         }
     }
 
@@ -309,6 +311,14 @@ final class SpotifyAccount {
         return r
     }
 
+    /// 유튜브에서 사라진 영상으로 맞춰 둔 곡은 기억을 지워 다음에 다시 찾게 한다
+    func forgetMatch(videoID: String) {
+        let keys = matches.filter { $0.value.id == videoID }.map(\.key)
+        guard !keys.isEmpty else { return }
+        keys.forEach { matches[$0] = nil }
+        if let d = try? JSONEncoder().encode(matches) { try? d.write(to: matchFile, options: .atomic) }
+    }
+
     private func acquireSlot() async {
         if resolving < 3 { resolving += 1; return }
         await withCheckedContinuation { waiters.append($0) }
@@ -325,7 +335,16 @@ final class SpotifyAccount {
         func close(_ d: Double?) -> Bool { guard let d, secs > 0 else { return true }; return abs(d - secs) <= max(20, secs * 0.12) }
         // 1) 공식 음원(Topic)
         let probe = Track(id: "spotify-\(s.id)", title: s.name, artist: s.artistText, duration: secs, channel: nil)
-        if let t = await YTDLP.officialAudio(for: probe), exact(t.duration) {
+        // 언어 버전이 다르면("English Ver." 등) 같은 곡이 아니다: 스포티파이에 그 표시가 없는데 영상에만 있으면 거른다
+        func langTag(_ x: String) -> String? {
+            let l = x.lowercased()
+            for (k, keys) in [("en", ["english ver", "eng ver", "english version", "(english)"]), ("ko", ["korean ver", "korean version", "한국어 ver", "한국어 버전"]),
+                              ("ja", ["japanese ver", "japanese version", "일본어 ver", "일본어 버전"]), ("zh", ["chinese ver", "chinese version", "중국어 ver", "중국어 버전"])]
+                where keys.contains(where: l.contains) { return k }
+            return nil
+        }
+        let wantTag = langTag(s.name)
+        if let t = await YTDLP.officialAudio(for: probe), exact(t.duration), langTag(t.title) == wantTag || langTag(t.title) == nil {
             return Track(id: t.id, title: s.name, artist: s.artistText, duration: t.duration, channel: t.channel)
         }
         // 2) 일반 검색: 길이가 맞고 노래인 것
@@ -351,7 +370,9 @@ final class SpotifyAccount {
             if c.isArtTrack, c.channel != "Release - Topic" { s += 2 }
             if (c.channel ?? "").lowercased().contains("official") { s += 1 }
             // 일본어 버전·일본어 자막 영상 (일본 노래면 다들 가나라 순위가 안 바뀐다)
-            if hasKana(c.title), !hasKana(name) { s -= 5 }
+            // (아티스트 이름만 가타카나인 "エスパ" 정도는 봐 준다)
+            if c.title.unicodeScalars.filter({ (0x3040...0x30FF).contains($0.value) }).count > 4, !hasKana(name) { s -= 5 }
+            if let t = langTag(c.title), t != wantTag { s -= 10 }
             // 가사 영상은 보통 음원을 그대로 써서 소리는 깨끗하다 → 살짝만 감점
             if ["가사", "lyrics", "lyric", "mp3"].contains(where: low.contains) { s -= 1 }
             if ["dance practice", "안무", "choreo", "fancam", "직캠", "relay", "reaction", "teaser", "challenge",

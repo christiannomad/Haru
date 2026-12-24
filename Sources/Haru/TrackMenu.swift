@@ -41,14 +41,17 @@ struct TrackMenu: View {
         }
         Button("영상 다운로드", systemImage: "arrow.down.to.line") { VideoDownloads.start(track) }
         Divider()
-        if artists.count == 1 {
+        // 유튜브 영상(노래가 아닌 것)은 채널 화면으로
+        if library.videoRecent.contains(where: { $0.id == track.id }) && !track.isArtTrack || Library.isVideoNotSong(track) {
+            Button("채널로 이동", systemImage: "person.crop.circle") { navigate(.channel(name: track.channel ?? track.artist, videoID: track.id)) }
+        } else if artists.count == 1 {
             Button("아티스트로 이동", systemImage: "music.microphone") { navigate(.artistName(artists[0])) }
         } else if artists.count > 1 {
             Menu {
                 ForEach(artists, id: \.self) { a in Button(a) { navigate(.artistName(a)) } }
             } label: { Label("아티스트로 이동", systemImage: "music.microphone") }
         }
-        if !artists.isEmpty {
+        if !artists.isEmpty && !Library.isVideoNotSong(track) {
             Button("앨범으로 이동", systemImage: "square.stack") { Task { await goToAlbum() } }
         }
         Divider()

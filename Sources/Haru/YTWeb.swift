@@ -3,6 +3,12 @@ import AppKit
 import AVFoundation
 import SwiftUI
 
+struct YTChannel: Hashable {
+    let id: String
+    let name: String
+    let subscribers: String?
+}
+
 // 맥용 유튜브 쇼츠 · 댓글 (유튜브 웹 내부 API, 로그인 필요 없음)
 
 struct YTComment: Identifiable, Hashable {
@@ -115,9 +121,13 @@ enum YTWeb {
     }
 
     /// 영상 검색 (제목을 한국어로 받는다 — yt-dlp 검색은 제목이 영어로 번역돼 온다)
-    static func videos(_ query: String) async -> [Track] {
-        guard let root = await post("search", ["query": query]) else { return [] }
+    static func videos(_ query: String) async -> [Track] { await videoPage(query: query, token: nil).0 }
+
+    /// 검색 한 쪽과 다음 쪽 토큰 (토큰으로 이어서 더 받는다)
+    static func videoPage(query: String, token: String?) async -> ([Track], String?) {
+        guard let root = await post("search", token.map { ["continuation": $0] } ?? ["query": query]) else { return ([], nil) }
         var out: [Track] = []
+        var next: String?
         func scan(_ o: Any) {
             if let d = o as? [String: Any] {
                 if let v = d["videoRenderer"] as? [String: Any], let id = v["videoId"] as? String {
@@ -131,9 +141,59 @@ enum YTWeb {
                 for key in d.keys.sorted() { scan(d[key]!) }
             } else if let a = o as? [Any] { for v in a { scan(v) } }
         }
-        scan(root["contents"] ?? [:])
+        // 첫 쪽은 contents, 이어받은 쪽은 onResponseReceivedCommands 안에 있다
+        scan(root["contents"] ?? root["onResponseReceivedCommands"] ?? [:])
+        func findToken(_ o: Any) {
+            guard next == nil else { return }
+            if let d = o as? [String: Any] {
+                if let c = d["continuationCommand"] as? [String: Any], let t = c["token"] as? String { next = t; return }
+                for v in d.values { findToken(v) }
+            } else if let a = o as? [Any] { for v in a { findToken(v) } }
+        }
+        findToken(root["contents"] ?? root["onResponseReceivedCommands"] ?? [:])
         var seen = Set<String>()
-        return out.filter { seen.insert($0.id).inserted }
+        return (out.filter { seen.insert($0.id).inserted }, next)
+    }
+
+    /// 이 영상을 올린 채널
+    static func channel(videoID: String) async -> YTChannel? {
+        guard let root = await post("next", ["videoId": videoID]) else { return nil }
+        var out: YTChannel?
+        walk(root) { d in
+            guard out == nil, let r = d["videoOwnerRenderer"] as? [String: Any],
+                  let browse = (r["navigationEndpoint"] as? [String: Any])?["browseEndpoint"] as? [String: Any],
+                  let id = browse["browseId"] as? String else { return out != nil }
+            out = YTChannel(id: id, name: text(r["title"]) ?? "", subscribers: text(r["subscriberCountText"]))
+            return true
+        }
+        return out
+    }
+
+    /// 채널의 '동영상' 탭 (최신순). token 이 있으면 그다음 묶음
+    static func channelVideos(_ c: YTChannel, token: String?) async -> ([Track], String?) {
+        let body: [String: Any] = token.map { ["continuation": $0] } ?? ["browseId": c.id, "params": "EgZ2aWRlb3PyBgQKAjoA"]
+        guard let root = await post("browse", body) else { return ([], nil) }
+        var out: [Track] = [], next: String?
+        func scan(_ o: Any) {
+            if let d = o as? [String: Any] {
+                if let v = d["lockupViewModel"] as? [String: Any], let id = v["contentId"] as? String, id.count == 11 {
+                    let title = text(((v["metadata"] as? [String: Any])?["lockupMetadataViewModel"] as? [String: Any])?["title"]) ?? ""
+                    var length: Double?
+                    walk(v["contentImage"] ?? [:]) { b in
+                        if let t = (b["thumbnailBadgeViewModel"] as? [String: Any])?["text"] as? String, t.contains(":") {
+                            length = t.split(separator: ":").compactMap { Double($0) }.reduce(0) { $0 * 60 + $1 }
+                        }
+                        return false
+                    }
+                    out.append(Track(id: id, title: title, artist: c.name, duration: length, channel: c.name))
+                    return
+                }
+                if let c = d["continuationItemRenderer"] as? [String: Any] { next = YTWeb.token(in: c); return }
+                for key in d.keys.sorted() { scan(d[key]!) }
+            } else if let a = o as? [Any] { for v in a { scan(v) } }
+        }
+        scan(root["contents"] ?? root["onResponseReceivedActions"] ?? [:])
+        return (out, next)
     }
 
     static func shorts(_ query: String) async -> [YTShort] {
@@ -248,7 +308,7 @@ struct CommentRowMac: View {
             .frame(width: isReply ? 22 : 32, height: isReply ? 22 : 32).clipShape(Circle())
             VStack(alignment: .leading, spacing: 4) {
                 Text("\(c.author) · \(c.time)").font(.system(size: 12)).foregroundStyle(.white.opacity(0.6))
-                Text(c.text).font(.system(size: 14)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                Text(Timestamps.link(c.text)).font(.system(size: 14)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: 16) {
                     if !c.likes.isEmpty { Label(c.likes, systemImage: "hand.thumbsup") }
                     if !c.replies.isEmpty, c.replies != "0" {
@@ -305,7 +365,8 @@ final class MacShortsModel {
 
     func start(artists: [String]) {
         guard items.isEmpty else { return }
-        queries = (artists.prefix(12).map { "\($0) shorts" } + ["kpop shorts", "힙합 shorts", "음악 shorts", "웃긴 shorts"]).shuffled()
+        queries = artists.prefix(16).map { "\($0) shorts" }.shuffled()
+        if queries.isEmpty { queries = ["kpop shorts", "음악 shorts", "웃긴 shorts"] }
         more()
     }
 
@@ -372,10 +433,12 @@ struct ShortsMacView: View {
     /// 내 알고리즘 반영: 유튜브 계정의 추천·시청 기록·좋아요 채널 → 라이브러리 최근 아티스트 순
     private var artists: [String] {
         let acc = YouTubeAccount.shared
-        let src = (acc.recommended.prefix(30) + acc.history.prefix(30) + acc.liked.prefix(20) + library.recent.prefix(40)).map(\.artist)
+        // 내가 보는 채널(시청 기록·좋아요·이 앱에서 본 영상)과 유튜브 추천 채널 기준 — 음악 가수 목록이 아니라
+        let src = (acc.history.prefix(40) + library.videoRecent.prefix(20) + acc.liked.prefix(20) + acc.recommended.prefix(30))
+            .map { $0.channel ?? $0.artist }
         var seen = Set<String>(), out: [String] = []
         for raw in src {
-            let a = (splitArtists(raw).first ?? raw).replacingOccurrences(of: " - Topic", with: "")
+            let a = raw.replacingOccurrences(of: " - Topic", with: "").trimmingCharacters(in: .whitespaces)
             if !a.isEmpty, seen.insert(a).inserted { out.append(a) }
         }
         return Array(out.prefix(24)).shuffled()
